@@ -64,6 +64,19 @@ function DianImportView() {
   const dianLedgerDataset = useStore((s) => s.dianLedgerDataset);
 
   const ready = Boolean(dianDoc.file && dianLedger.file);
+  // Se calcula sobre el mapeo vigente (el usuario puede haberlo corregido a mano).
+  const missingFor = (kind: 'dian' | 'ledger', mapping: Record<string, number>, prefix: string) => {
+    const out = fieldsFor(kind)
+      .filter((f) => f.required && (mapping[f.key] ?? -1) < 0)
+      .map((f) => prefix + f.label);
+    if ((mapping.debit ?? -1) < 0 && (mapping.credit ?? -1) < 0 && (mapping.amount ?? -1) < 0 && !out.some((x) => /valor/i.test(x))) {
+      out.push(prefix + 'Valor');
+    }
+    return out;
+  };
+  const missingRequired = ready
+    ? [...missingFor('dian', dianDoc.mapping, 'DIAN: '), ...missingFor('ledger', dianLedger.mapping, 'auxiliar: ')]
+    : [];
 
   return (
     <div>
@@ -140,13 +153,21 @@ function DianImportView() {
         </Card>
       )}
 
-      {ready && dianDataset && dianLedgerDataset && (
+      {ready && (
         <Card title="6. Ejecutar la conciliación" className="mb-16">
-          <p className="mb-12">
-            Se cruzarán {formatNumber(dianDataset.rows.length)} documentos DIAN contra{' '}
-            {formatNumber(dianLedgerDataset.rows.length)} registros contables.
-          </p>
-          <button className="btn primary" onClick={() => void runDian()}>
+          {missingRequired.length ? (
+            <p className="mb-12">
+              Faltan columnas obligatorias por asignar en los pasos 3 y 4: {missingRequired.join(', ')}.
+            </p>
+          ) : (
+            <p className="mb-12">
+              {dianDataset && dianLedgerDataset
+                ? 'Se cruzarán ' + formatNumber(dianDataset.rows.length) + ' documentos DIAN contra ' +
+                  formatNumber(dianLedgerDataset.rows.length) + ' registros contables.'
+                : 'Los dos archivos están cargados.'}
+            </p>
+          )}
+          <button className="btn primary" disabled={missingRequired.length > 0} onClick={() => void runDian()}>
             <IconPlay size={15} /> Ejecutar conciliación
           </button>
         </Card>
