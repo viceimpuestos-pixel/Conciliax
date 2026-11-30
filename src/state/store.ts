@@ -675,7 +675,11 @@ export const useStore = create<AppState>((set, get) => ({
           ...loaded.warnings.map((w) => 'DIAN: ' + w),
         ],
         dianResult: null,
+        dianDataset: null,
       });
+      // Con los dos archivos cargados se construyen los datos de una vez: así
+      // aparece el paso "Ejecutar la conciliación" sin tocar ninguna opción.
+      get().buildDianDatasets();
       get().log('Carga de reporte DIAN', file.name + ' (' + loaded.sheet.totalRows + ' filas)');
     } catch (e) {
       set({ dianError: 'No se pudo leer el reporte DIAN: ' + (e as Error).message });
@@ -694,7 +698,9 @@ export const useStore = create<AppState>((set, get) => ({
           ...loaded.warnings.map((w) => 'Auxiliar: ' + w),
         ],
         dianResult: null,
+        dianLedgerDataset: null,
       });
+      get().buildDianDatasets();
       get().log('Carga de auxiliar (DIAN)', file.name + ' (' + loaded.sheet.totalRows + ' filas)');
     } catch (e) {
       set({ dianError: 'No se pudo leer el auxiliar: ' + (e as Error).message });
@@ -710,12 +716,14 @@ export const useStore = create<AppState>((set, get) => ({
       headerRowIndex,
     });
     const detection = detectMapping(loaded.sheet, kind);
-    set({ [which]: { ...slot, file: loaded, mapping: detection.mapping, detection } } as never);
+    set({ [which]: { ...slot, file: loaded, mapping: detection.mapping, detection }, dianResult: null } as never);
+    get().buildDianDatasets();
   },
 
   setDianMapping(which, field, columnIndex) {
     const slot = get()[which];
-    set({ [which]: { ...slot, mapping: { ...slot.mapping, [field]: columnIndex } } } as never);
+    set({ [which]: { ...slot, mapping: { ...slot.mapping, [field]: columnIndex } }, dianResult: null } as never);
+    get().buildDianDatasets();
   },
 
   autoDetectDian(which) {
@@ -723,15 +731,20 @@ export const useStore = create<AppState>((set, get) => ({
     if (!slot.file) return;
     const kind = which === 'dianDoc' ? 'dian' : 'ledger';
     const detection = detectMapping(slot.file.sheet, kind);
-    set({ [which]: { ...slot, mapping: detection.mapping, detection } } as never);
+    set({ [which]: { ...slot, mapping: detection.mapping, detection }, dianResult: null } as never);
+    get().buildDianDatasets();
   },
 
   buildDianDatasets() {
     const { dianDoc, dianLedger, dianBuildOptions } = get();
     if (!dianDoc.file || !dianLedger.file) return;
-    const dianDataset = buildDianDataset(dianDoc.file.sheet, dianDoc.mapping, dianBuildOptions);
-    const dianLedgerDataset = buildLedgerDataset(dianLedger.file.sheet, dianLedger.mapping, dianBuildOptions);
-    set({ dianDataset, dianLedgerDataset });
+    try {
+      const dianDataset = buildDianDataset(dianDoc.file.sheet, dianDoc.mapping, dianBuildOptions);
+      const dianLedgerDataset = buildLedgerDataset(dianLedger.file.sheet, dianLedger.mapping, dianBuildOptions);
+      set({ dianDataset, dianLedgerDataset });
+    } catch (e) {
+      set({ dianDataset: null, dianLedgerDataset: null, dianError: 'No se pudieron preparar los datos: ' + (e as Error).message });
+    }
   },
 
   async loadDianDemo() {
