@@ -39,11 +39,25 @@ export function taxKindOf(account: string): TaxKind | null {
   return null;
 }
 
+/**
+ * Autorretención (renta / CREE / especial): la practica la propia empresa
+ * sobre sus ventas (236570, 236575, contra 1355). No es una retención que el
+ * cliente o el proveedor descuente de la factura, ni es un documento.
+ */
+export function isSelfWithholding(l: LedgerTx): boolean {
+  return /^23657[05]/.test(acc(l)) || /AUTO\s*-?\s*R{1,2}ETEN/i.test(l.description ?? '');
+}
+
+/** ¿Es una línea de impuesto (IVA, retención, autorretención) del comprobante? */
+export function isTaxLine(l: LedgerTx): boolean {
+  return isSelfWithholding(l) || taxKindOf(acc(l)) !== null;
+}
+
 /** ¿Es la línea de cuenta por pagar / por cobrar de la factura? */
 export function isSettlementLine(l: LedgerTx): boolean {
   const a = acc(l);
-  if (!a) return true; // auxiliar sin cuenta: no se puede descartar
-  if (taxKindOf(a)) return false;
+  if (!a) return !isSelfWithholding(l); // auxiliar sin cuenta: no se puede descartar
+  if (isTaxLine(l)) return false;
   return /^(22|23|13|28)/.test(a);
 }
 
@@ -66,7 +80,7 @@ export function voucherTaxes(lines: LedgerTx[]): VoucherTaxes {
   for (const l of lines) {
     const a = acc(l);
     const kind = taxKindOf(a);
-    if (!kind) continue;
+    if (!kind || isSelfWithholding(l)) continue;
     // Las retenciones van por el lado contrario a la cuenta por pagar; un
     // reverso (mismo lado) resta.
     const value = Math.round(Math.abs(l.debit - l.credit) * 100) / 100;

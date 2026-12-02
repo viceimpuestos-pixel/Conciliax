@@ -133,3 +133,27 @@ describe('digitTypo', () => {
     expect(digitTypo(1709145, 1651695)).toBeNull();
   });
 });
+
+describe('autorretención de una factura de venta (FV-25677-BQF · BDP)', () => {
+  const dianRow = ['Factura electrónica', '806008047', 'BDP COLOMBIA S.A.S', 'BQF', '25677', '24/11/2026', 162164, 25891];
+  const autoret = ['24/11/2026', '23657005', '806008047', 'BDP COLOMBIA S.A.S', 'FV-25677-BQF', 'AUTORETENCION CREE 1.10%', 0, 1499];
+
+  it('si el auxiliar sólo trae la autorretención, la explica en la fila de la factura', () => {
+    const { dian, ledger, result } = build([dianRow], [autoret]);
+    const rows = buildDianCrossRows(dian.rows, ledger.rows, result);
+    expect(rows).toHaveLength(1);
+    expect(rows[0].dianDoc).toBe('BQF 25677');
+    expect(rows[0].detalle).toContain('sólo aparece Autorretención 1.499');
+    expect(rows[0].detalle).toContain('cobrar (13)');
+  });
+
+  it('con la cuenta por cobrar, concilia y la autorretención no cuenta como retención', () => {
+    const { dian, ledger, result } = build(
+      [dianRow],
+      [['24/11/2026', '13050505', '806008047', 'BDP COLOMBIA S.A.S', 'FV-25677-BQF', 'FACTURA DE VENTA FV-25677-BQF', 162164, 0], autoret],
+    );
+    const rows = buildDianCrossRows(dian.rows, ledger.rows, result);
+    expect(rows).toHaveLength(1);
+    expect(rows[0].observacion).toBe('Conciliado');
+  });
+});

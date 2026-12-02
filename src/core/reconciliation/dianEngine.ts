@@ -32,7 +32,7 @@ import { duplicateIds } from './engine';
 import { daysBetween } from '../normalize/dates';
 import { calcDV, nitEquals } from '../normalize/nit';
 import { nameSimilarity, normalizeRef, refMatches } from '../normalize/text';
-import { explainTaxes, voucherTaxes } from './dianTaxes';
+import { explainTaxes, isTaxLine, voucherTaxes } from './dianTaxes';
 import { dianDocKind, kindsCompatible, ledgerDocKind } from './dianDocKind';
 import type { DianWithholding } from '../types';
 
@@ -541,6 +541,8 @@ export function reconcileDian(input: DianReconcileInput): DianReconciliationResu
       const l = ledger[ledgerIdx];
       if (ignoredLedger.has(l.id) || takenLedger.has(l.id)) continue;
       if (rejected.has(pairKey(d.id, l.id))) continue;
+      // IVA, retenciones y autorretención son parte del comprobante, no la factura.
+      if (isTaxLine(l)) continue;
 
       const s = scoreDianPair(d, l, cfg, ctxOf(l));
       if (!s.viable || s.score <= 0) continue;
@@ -649,6 +651,31 @@ export function reconcileDian(input: DianReconcileInput): DianReconciliationResu
     if (m && k) voucherCoverage.set(k, m);
   }
 
+  // Documentos DIAN por tercero + número (sólo dígitos): enlaza líneas sueltas
+  // del auxiliar (autorretención, IVA, una cuenta por cobrar con otro folio
+  // interno) con la factura cuyo número llevan, p. ej. FV-25677-BQF → 25677.
+  const digitsOf = (x: unknown) => String(x ?? '').replace(/\D/g, '').replace(/^0+/, '');
+  const dianByNitNumber = new Map<string, DianTx>();
+  for (const d of dian) {
+    const num = digitsOf(d.number);
+    if (!d.nit || num.length < 3 || notValid.has(d.id)) continue;
+    for (const k of nitIndexKeys(d.nit)) dianByNitNumber.set(k + '|' + num, d);
+  }
+  const linkedDoc = (l: LedgerTx): DianTx | undefined => {
+    if (!l.thirdPartyId) return undefined;
+    const runs = [l.invoiceNumber, l.documentNumber, l.description]
+      .flatMap((x) => String(x ?? '').match(/\d{3,}/g) ?? [])
+      .map((x) => x.replace(/^0+/, ''));
+    for (const k of nitIndexKeys(l.thirdPartyId)) {
+      for (const r of runs) {
+        const d = dianByNitNumber.get(k + '|' + r);
+        if (d) return d;
+      }
+    }
+    return undefined;
+  };
+  const ledgerDocLink = new Map<string, string>();
+
   const dianStatus = new Map<string, DianMatchStatus>();
   const ledgerStatus = new Map<string, DianMatchStatus>();
   const unmatchedDian: string[] = [];
@@ -687,6 +714,16 @@ export function reconcileDian(input: DianReconcileInput): DianReconciliationResu
       ledgerStatus.set(l.id, sibling.status);
       continue;
     }
+    const linked = linkedDoc(l);
+    if (linked) {
+      ledgerDocLink.set(l.id, linked.id);
+      const lm = byDian.get(linked.id);
+      // Factura ya cruzada con otra línea: esta línea es parte del mismo documento.
+      if (lm) {
+        ledgerStatus.set(l.id, lm.status);
+        continue;
+      }
+    }
     const knownVendor = l.thirdPartyId && nitIndexKeys(l.thirdPartyId).some((k) => dianNitSet.has(k));
     if (!knownVendor) {
       ledgerStatus.set(l.id, 'FUERA_DE_ALCANCE');
@@ -702,6 +739,7 @@ export function reconcileDian(input: DianReconcileInput): DianReconciliationResu
     byLedger,
     dianStatus,
     ledgerStatus,
+    ledgerDocLink,
     unmatchedDian,
     unmatchedLedger,
     ignoredDian,
