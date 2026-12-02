@@ -25,6 +25,8 @@
  */
 
 import type { DianTx, DianWithholding, LedgerTx } from '../types';
+import { normalizeText } from '../normalize/text';
+import { ledgerDocKind } from './dianDocKind';
 
 const acc = (l: LedgerTx) => String(l.accountCode ?? '').replace(/\D/g, '');
 
@@ -51,6 +53,16 @@ export function isSelfWithholding(l: LedgerTx): boolean {
 /** ¿Es una línea de impuesto (IVA, retención, autorretención) del comprobante? */
 export function isTaxLine(l: LedgerTx): boolean {
   return isSelfWithholding(l) || taxKindOf(acc(l)) !== null;
+}
+
+/** Pago, nota bancaria o egreso de una factura (no su causación). */
+export function isPaymentLine(l: LedgerTx): boolean {
+  const a = acc(l);
+  // Sólo en cuentas por pagar/cobrar o bancos: "Pago factura 4077" en un
+  // ingreso (4135) sigue siendo el registro de la venta.
+  if (!/^(11|13|22|23)/.test(a)) return false;
+  if (/^(PAGO|ABONO|CANCELA)/.test(normalizeText(l.description))) return true;
+  return /^(22|23)/.test(a) && l.debit > l.credit && ledgerDocKind(l) !== 'NOTA_CREDITO';
 }
 
 /** ¿Es la línea de cuenta por pagar / por cobrar de la factura? */

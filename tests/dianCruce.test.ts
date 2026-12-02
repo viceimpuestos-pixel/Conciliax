@@ -157,3 +157,38 @@ describe('autorretención de una factura de venta (FV-25677-BQF · BDP)', () => 
     expect(rows[0].observacion).toBe('Conciliado');
   });
 });
+
+describe('sólo facturas en el lado contable', () => {
+  const { dian, ledger, result } = build(
+    [
+      ['Factura electrónica', '900092385', 'UNE TELECOMUNICACIONES S.A', 'FOPU', '2201715', '18/11/2026', 919980, 0],
+      ['Factura electrónica', '900092385', 'UNE TELECOMUNICACIONES S.A', 'FOPU', '2224524', '18/11/2026', 1619976, 258652],
+      ['Factura electrónica', '900092385', 'UNE TELECOMUNICACIONES S.A', 'FOPU', '1251190', '18/10/2026', 919980, 0],
+      ['Factura electrónica', '800215775', 'SOCIEDAD PORTUARIA REGIONAL', 'FESP', '1', '03/11/2026', 1000, 0],
+    ],
+    [
+      ['23/11/2026', '22050505', '900092385', 'UNE TELECOMUNICACIONES S.A', 'FC-353007-0', 'CUENTA POR PAGAR, FACTURA: FOPU2224524, DO: null', 0, 1619976],
+      ['23/11/2026', '24080301', '900092385', 'UNE TELECOMUNICACIONES S.A', 'FC-353007-0', 'IVA DESCONTABLE POR SERVICIOS 16%', 258652, 0],
+      ['23/11/2026', '51353507', '900092385', 'UNE TELECOMUNICACIONES S.A', 'FC-353007-0', 'INTERNET', 1361324, 0],
+      ['07/11/2026', '22050505', '900092385', 'UNE TELECOMUNICACIONES S.A', 'NB-369547-0', 'PAGO FACTURA FOPU1251190', 919980, 0],
+      ['03/11/2026', '22050505', '900092385', 'UNE TELECOMUNICACIONES S.A', 'NC-3234-0', 'PAGO FOPU1235674', 1735490, 0],
+      ['03/11/2026', '22050501', '800215775', 'SOCIEDAD PORTUARIA REGIONAL', 'FC-176168-0', 'CUENTA POR PAGAR, FACTURA: 103684074, DO: 269419500', 0, 1037400],
+    ],
+  );
+  const rows = buildDianCrossRows(dian.rows, ledger.rows, result);
+  const ledgerOnly = rows.filter((r) => !r.dianDoc);
+
+  it('no lista pagos, notas contables ni gasto/IVA de una factura cruzada', () => {
+    expect(ledgerOnly.map((r) => r.contabDoc)).toEqual([expect.stringContaining('FC-176168-0')]);
+    expect(rows.some((r) => r.tipo === 'Nota crédito')).toBe(false);
+  });
+
+  it('gasto de un DO de cliente sale como pago a terceros', () => {
+    expect(ledgerOnly[0].observacion).toBe('Pago a terceros (DO)');
+  });
+
+  it('factura sólo pagada: avisa que falta la causación', () => {
+    expect(rows.find((r) => r.dianDoc === 'FOPU 1251190')!.detalle).toContain('sólo aparece el pago (NB-369547-0');
+    expect(rows.find((r) => r.dianDoc === 'FOPU 2201715')!.detalle).toContain('ninguno es esta factura');
+  });
+});

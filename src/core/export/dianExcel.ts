@@ -14,7 +14,8 @@ import * as XLSX from 'xlsx';
 import type { DianMatch, DianReconciliationResult, DianTx, LedgerTx } from '../types';
 import { DIAN_STATUS_LABEL } from '../types';
 import { formatNit } from '../normalize/nit';
-import { isSelfWithholding, isSettlementLine } from '../reconciliation/dianTaxes';
+import { normalizeText } from '../normalize/text';
+import { isPaymentLine, isSelfWithholding, isSettlementLine, isTaxLine } from '../reconciliation/dianTaxes';
 import { dianDocKind, DOC_KIND_LABEL, kindSign, ledgerDocKind, type DocKind } from '../reconciliation/dianDocKind';
 import { normalizeRef } from '../normalize/text';
 
@@ -60,6 +61,11 @@ export function buildDianCrossRows(dian: DianTx[], ledger: LedgerTx[], result: D
   const maxT = dianTimes.length ? new Date(Math.max(...dianTimes)) : null;
   const dianFrom = minT ? new Date(minT.getFullYear(), minT.getMonth(), 1).getTime() : null;
   const dianTo = maxT ? new Date(maxT.getFullYear(), maxT.getMonth() + 1, 0, 23, 59, 59).getTime() : null;
+  const nitKey = (n: string | undefined) => {
+    const x = String(n ?? '').replace(/\D/g, '');
+    return x.length >= 9 ? x.slice(0, 9) : x;
+  };
+  const ledgerNits = new Set(ledger.map((l) => nitKey(l.thirdPartyId)).filter(Boolean));
   // Documentos DIAN por número (sin prefijo), para detectar NIT distinto.
   const byNumber = new Map<string, DianTx[]>();
   for (const d of dian) {
@@ -109,19 +115,33 @@ export function buildDianCrossRows(dian: DianTx[], ledger: LedgerTx[], result: D
     const cents = m?.reasons.find((x) => x.code === 'VALOR_EXACTO' && /centavos/.test(x.label));
     if (cents) detail.push(cents.label);
     const linked = linkedByDian.get(d.id) ?? [];
-    if (!l && linked.length) {
-      const desc = linked
+    const payments = linked.filter(isPaymentLine);
+    const others = linked.filter((x) => !isPaymentLine(x));
+    if (!l && payments.length && !others.length) {
+      detail.push(
+        'No está causada en el auxiliar: sólo aparece el pago (' +
+          payments.map((x) => x.documentNumber + ' ' + Math.abs(x.amount).toLocaleString('es-CO')).join(', ') +
+          '). Revise si se causó en otro período o falta registrarla',
+      );
+    } else if (!l && others.length) {
+      const desc = others
         .map((x) => lineLabel(x) + ' ' + Math.abs(x.amount).toLocaleString('es-CO') + ' (cuenta ' + x.accountCode + ', ' + x.documentNumber + ')')
         .join(' + ');
-      if (linked.some(isSettlementLine)) {
+      if (others.some(isSettlementLine)) {
         detail.push('En contabilidad está como ' + desc + ', pero el valor no coincide: revise el valor registrado');
       } else {
         detail.push(
-          'En contabilidad sólo aparece ' + desc + '. Falta la línea de la cuenta por ' + (linked.some(isSelfWithholding) ? 'cobrar (13)' : 'pagar o cobrar') +
+          'En contabilidad sólo aparece ' + desc + '. Falta la línea de la cuenta por ' + (others.some(isSelfWithholding) ? 'cobrar (13)' : 'pagar o cobrar') +
             ' de ese comprobante: revise que el auxiliar cargado incluya todas las cuentas',
         );
       }
-    } else if (!l && status === 'NO_CONCILIADO') detail.push('No está en la contabilidad');
+    } else if (!l && status === 'NO_CONCILIADO') {
+      detail.push(
+        ledgerNits.has(nitKey(d.nit))
+          ? 'No está en la contabilidad: el proveedor tiene otros movimientos en el auxiliar, pero ninguno es esta factura'
+          : 'No está en la contabilidad: el NIT no tiene ningún movimiento en el auxiliar (si se pagó por caja menor, tarjeta o reembolso, puede estar registrada a nombre de otro tercero)',
+      );
+    }
     if (status === 'NO_VALIDO') detail.push('Documento ' + (d.statusRaw || 'no válido') + ' ante la DIAN');
     if (m && m.daysDiff !== null && Math.abs(m.daysDiff) > 0) detail.push(Math.abs(m.daysDiff) + ' día(s) entre la emisión y el registro');
 
@@ -148,10 +168,39 @@ export function buildDianCrossRows(dian: DianTx[], ledger: LedgerTx[], result: D
 
   // Registros contables sin documento DIAN. Las líneas de IVA/retención del
   // comprobante de una factura cruzada ya están cubiertas (estado CONCILIADO).
+  // ¿El reporte DIAN trae compras, ventas o ambas? Se infiere de lo que cruzó:
+  // si ninguna venta (13/41) cruzó, el reporte es de documentos recibidos y las
+  // ventas del auxiliar no tienen con qué compararse (y viceversa).
+  const sideOf = (l: LedgerTx): 'VENTA' | 'COMPRA' | null => {
+    const a = String(l.accountCode ?? '').replace(/\D/g, '');
+    if (/^(13|4)/.test(a)) return 'VENTA';
+    if (/^(22|23|28|1[4-7]|5|6|7)/.test(a)) return 'COMPRA';
+    return null;
+  };
+  const voucherKey = (l: LedgerTx) => normalizeRef(l.documentNumber) || l.id;
+  const vouchersWithSettlement = new Set<string>();
+  for (const l of ledger) {
+    if (String(l.accountCode ?? '').trim() && isSettlementLine(l) && !/^(21|24|25|26)/.test(String(l.accountCode))) {
+      vouchersWithSettlement.add(voucherKey(l));
+    }
+  }
+  const sides = new Set<string>();
+  for (const m of result.byLedger.values()) {
+    const l = ledgerById.get(m.ledgerId);
+    const side = l && sideOf(l);
+    if (side) sides.add(side);
+  }
+
   for (const l of ledger) {
     if (result.byLedger.has(l.id)) continue;
+    // Gasto, IVA o retención de un comprobante cuya factura ya cruzó (aunque
+    // quede en revisión o con diferencia): se ve en la fila de esa factura.
+    if (result.ledgerCoverage?.has(l.id)) continue;
     const status = result.ledgerStatus.get(l.id) ?? 'NO_CONCILIADO';
     if (status === 'CONCILIADO') continue;
+    if (!isInvoiceRegistration(l, vouchersWithSettlement.has(voucherKey(l)), vouchersWithSettlement.size > 0)) continue;
+    const side = sideOf(l);
+    if (side && sides.size && !sides.has(side)) continue;
     // Tercero que no aparece en el reporte DIAN: sólo se lista si el registro
     // es claramente una factura o nota (no pagos, cruces ni ajustes).
     const lk = ledgerDocKind(l);
@@ -160,6 +209,8 @@ export function buildDianCrossRows(dian: DianTx[], ledger: LedgerTx[], result: D
     if (result.ledgerDocLink?.has(l.id) && !isSettlementLine(l)) continue;
     const kind = lk ?? 'FACTURA';
     const sign = kindSign(kind);
+    const similar = sameNumber(l);
+    const operation = similar ? null : operationOf(l);
     rows.push({
       fecha: l.date,
       tipo: DOC_KIND_LABEL[kind],
@@ -174,8 +225,11 @@ export function buildDianCrossRows(dian: DianTx[], ledger: LedgerTx[], result: D
       totalContab: r2(sign * Math.abs(l.amount)),
       retenciones: null,
       diferencia: r2(-sign * Math.abs(l.amount)),
-      observacion: status === 'IGNORADO' ? 'Ignorado' : 'No conciliado',
-      detalle: ledgerMissingReason(l, status, dianFrom, dianTo, fmt, sameNumber(l)),
+      observacion: status === 'IGNORADO' ? 'Ignorado' : operation ? 'Pago a terceros (DO)' : 'No conciliado',
+      detalle: operation
+        ? 'Gasto de la operación DO ' + operation + ' por cuenta del cliente: la factura suele ir a nombre del importador, por eso no aparece en el reporte DIAN de la agencia' +
+          (l.description ? ' · ' + l.description : '')
+        : ledgerMissingReason(l, status, dianFrom, dianTo, fmt, similar),
       kind,
       origen: 'CONTABILIDAD',
     });
@@ -230,6 +284,40 @@ function ledgerMissingReason(
   if (/^\d{1,2}[/-]\d{1,2}[/-]\d{2,4}$/.test(inv)) parts.push('El número de factura registrado (' + inv + ') es una fecha');
   if (l.description) parts.push(l.description);
   return parts.join(' · ');
+}
+
+/**
+ * ¿La línea registra una factura o nota (lo que debería tener documento DIAN)?
+ * Con cuentas PUC: sólo la cuenta por pagar / por cobrar, por el lado de la
+ * causación (crédito a la 22, débito a la 13) o una nota crédito. Quedan fuera
+ * pagos y notas bancarias ("PAGO FACTURA …"), gastos, IVA y retenciones del
+ * mismo comprobante, nómina, provisiones e ingresos.
+ */
+export function isInvoiceRegistration(l: LedgerTx, voucherHasSettlement = true, ledgerHasSettlement = true): boolean {
+  const a = String(l.accountCode ?? '').replace(/\D/g, '');
+  const desc = normalizeText(l.description);
+  if (/^(PAGO|ABONO|CRUCE|CANCELA|ANTICIPO|LEGALIZA|TRASLADO|RECAUDO|CONSIGNA)/.test(desc)) return false;
+  if (!a) return true; // auxiliar sin cuentas: no se puede descartar
+  if (!isSettlementLine(l)) {
+    // Comprobante sin cuenta por cobrar en el auxiliar cargado: la factura de
+    // venta se ve por el ingreso (crédito a la 4). Si el auxiliar no trae
+    // ninguna cuenta por pagar/cobrar, el gasto (débito a 5/6/7/1x) es la factura.
+    if (isTaxLine(l)) return false;
+    if (!voucherHasSettlement && /^4/.test(a)) return l.credit > l.debit || ledgerDocKind(l) === 'NOTA_CREDITO';
+    if (!ledgerHasSettlement && /^(5|6|7|14|15|17)/.test(a)) return l.debit > l.credit || ledgerDocKind(l) === 'NOTA_CREDITO';
+    return false;
+  }
+  if (/^(25|26|21|24)/.test(a)) return false;
+  const kind = ledgerDocKind(l);
+  if (kind === 'NOTA_CREDITO') return true;
+  if (/^13/.test(a)) return l.debit > l.credit;
+  return l.credit > l.debit;
+}
+
+/** Número de DO (operación aduanera del cliente) del registro, si lo trae. */
+function operationOf(l: LedgerTx): string | null {
+  const m = String(l.description ?? '').match(/\bDO\s*:?\s*([A-Z0-9-]{4,})/i);
+  return m && !/^null$/i.test(m[1]) ? m[1] : null;
 }
 
 /** Nombre de la línea contable para los mensajes. */

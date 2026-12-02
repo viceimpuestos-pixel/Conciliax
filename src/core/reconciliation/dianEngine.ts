@@ -32,7 +32,7 @@ import { duplicateIds } from './engine';
 import { daysBetween } from '../normalize/dates';
 import { calcDV, nitEquals } from '../normalize/nit';
 import { nameSimilarity, normalizeRef, refMatches } from '../normalize/text';
-import { explainTaxes, isTaxLine, voucherTaxes } from './dianTaxes';
+import { explainTaxes, isPaymentLine, isTaxLine, voucherTaxes } from './dianTaxes';
 import { dianDocKind, kindsCompatible, ledgerDocKind } from './dianDocKind';
 import type { DianWithholding } from '../types';
 
@@ -543,6 +543,9 @@ export function reconcileDian(input: DianReconcileInput): DianReconciliationResu
       if (rejected.has(pairKey(d.id, l.id))) continue;
       // IVA, retenciones y autorretención son parte del comprobante, no la factura.
       if (isTaxLine(l)) continue;
+      // El pago de una factura no es su causación (una nota crédito del
+      // proveedor sí va por el débito de la cuenta por pagar).
+      if (isPaymentLine(l) && (dianDocKind(d) !== 'NOTA_CREDITO' || /^(PAGO|ABONO|CANCELA)/i.test(l.description.trim()))) continue;
 
       const s = scoreDianPair(d, l, cfg, ctxOf(l));
       if (!s.viable || s.score <= 0) continue;
@@ -675,6 +678,7 @@ export function reconcileDian(input: DianReconcileInput): DianReconciliationResu
     return undefined;
   };
   const ledgerDocLink = new Map<string, string>();
+  const ledgerCoverage = new Map<string, string>();
 
   const dianStatus = new Map<string, DianMatchStatus>();
   const ledgerStatus = new Map<string, DianMatchStatus>();
@@ -712,6 +716,7 @@ export function reconcileDian(input: DianReconcileInput): DianReconciliationResu
     const sibling = groupCoverage.get(ledgerGroupKey(l)) ?? voucherCoverage.get(normalizeRef(l.documentNumber));
     if (sibling) {
       ledgerStatus.set(l.id, sibling.status);
+      ledgerCoverage.set(l.id, sibling.dianId);
       continue;
     }
     const linked = linkedDoc(l);
@@ -721,6 +726,7 @@ export function reconcileDian(input: DianReconcileInput): DianReconciliationResu
       // Factura ya cruzada con otra línea: esta línea es parte del mismo documento.
       if (lm) {
         ledgerStatus.set(l.id, lm.status);
+        ledgerCoverage.set(l.id, lm.dianId);
         continue;
       }
     }
@@ -740,6 +746,7 @@ export function reconcileDian(input: DianReconcileInput): DianReconciliationResu
     dianStatus,
     ledgerStatus,
     ledgerDocLink,
+    ledgerCoverage,
     unmatchedDian,
     unmatchedLedger,
     ignoredDian,
