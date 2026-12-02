@@ -46,7 +46,10 @@ export function dianDocKind(d: DianTx): DocKind {
  */
 export function ledgerDocKind(l: LedgerTx): DocKind | null {
   const t = normalizeText([l.documentType, l.description].filter(Boolean).join(' '));
-  const doc = normalizeText(l.documentNumber).replace(/\s/g, '');
+  // "NC-3234-0", "NB-369547-0": comprobante interno del software contable
+  // (nota contable, nota bancaria), no una nota crédito electrónica.
+  const internal = /^[A-Z]{1,4}-\d+-\d+$/i.test(String(l.documentNumber ?? '').trim());
+  const doc = internal ? '' : normalizeText(l.documentNumber).replace(/\s/g, '');
   if (NC.test(t) || /^NC\d/.test(doc)) return 'NOTA_CREDITO';
   if (ND.test(t) || /^ND\d/.test(doc)) return 'NOTA_DEBITO';
   if (FV.test(t)) return 'FACTURA';

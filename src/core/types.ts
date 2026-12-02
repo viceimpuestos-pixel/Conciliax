@@ -429,6 +429,8 @@ export interface DianReconciliationResult {
    * factura 25677). ledgerId → dianId.
    */
   ledgerDocLink?: Map<string, string>;
+  /** Líneas sin cruce propio cubiertas por otra línea del mismo comprobante. ledgerId → dianId. */
+  ledgerCoverage?: Map<string, string>;
   unmatchedDian: string[];
   unmatchedLedger: string[];
   ignoredDian: Set<string>;
