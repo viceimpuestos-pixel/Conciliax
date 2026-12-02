@@ -12,6 +12,8 @@ import React, { useMemo, useRef, useState } from 'react';
 import { useStore } from '../../state/store';
 import type { DianMatch, DianMatchStatus, DianReconciliationResult, DianTx, FieldSpec, LedgerTx } from '../../core/types';
 import { DIAN_STATUS_LABEL } from '../../core/types';
+import { exportDianCross } from '../../core/export/dianExcel';
+import { DOC_KIND_LABEL, dianDocKind, kindSign, ledgerDocKind, type DocKind } from '../../core/reconciliation/dianDocKind';
 import { formatDate } from '../../core/normalize/dates';
 import { formatMoney, formatNumber } from '../../core/normalize/money';
 import { formatNit } from '../../core/normalize/nit';
@@ -29,6 +31,7 @@ import {
   IconFile,
   IconPlay,
   IconRefresh,
+  IconDownload,
   IconTable,
   IconUnlink,
   IconUpload,
@@ -388,6 +391,7 @@ function DianResultsView() {
   const [tab, setTab] = useState<Tab>('dian');
   const [search, setSearch] = useState('');
   const [estado, setEstado] = useState<DianMatchStatus | 'todos'>('todos');
+  const [tipo, setTipo] = useState<DocKind | 'todos'>('todos');
   const [openDoc, setOpenDoc] = useState<DianTx | null>(null);
   const [openLedger, setOpenLedger] = useState<LedgerTx | null>(null);
 
@@ -400,6 +404,7 @@ function DianResultsView() {
     return dianDataset.rows.filter((d) => {
       const status = dianResult.dianStatus.get(d.id) ?? 'NO_CONCILIADO';
       if (estado !== 'todos' && status !== estado) return false;
+      if (tipo !== 'todos' && dianDocKind(d) !== tipo) return false;
       if (!q) return true;
       return (
         d.thirdPartyName.toLowerCase().includes(q) ||
@@ -408,13 +413,14 @@ function DianResultsView() {
         d.prefix.toLowerCase().includes(q)
       );
     });
-  }, [dianDataset, dianResult, search, estado]);
+  }, [dianDataset, dianResult, search, estado, tipo]);
 
   const ledgerRows = useMemo(() => {
     const q = search.trim().toLowerCase();
     return dianLedgerDataset.rows.filter((l) => {
       const status = dianResult.ledgerStatus.get(l.id) ?? 'NO_CONCILIADO';
       if (estado !== 'todos' && status !== estado) return false;
+      if (tipo !== 'todos' && (ledgerDocKind(l) ?? 'FACTURA') !== tipo) return false;
       if (!q) return true;
       return (
         l.thirdPartyName.toLowerCase().includes(q) ||
@@ -423,7 +429,7 @@ function DianResultsView() {
         l.description.toLowerCase().includes(q)
       );
     });
-  }, [dianLedgerDataset, dianResult, search, estado]);
+  }, [dianLedgerDataset, dianResult, search, estado, tipo]);
 
   const dianColumns: Column<DianTx>[] = [
     {
@@ -435,6 +441,13 @@ function DianResultsView() {
     },
     { key: 'fecha', header: 'Fecha', render: (d) => formatDate(d.issueDate), sortValue: (d) => d.issueDate?.getTime() ?? 0, nowrap: true },
     {
+      key: 'tipo',
+      header: 'Tipo',
+      render: (d) => DOC_KIND_LABEL[dianDocKind(d)],
+      sortValue: (d) => dianDocKind(d),
+      nowrap: true,
+    },
+    {
       key: 'doc',
       header: 'Documento',
       render: (d) => (d.prefix ? d.prefix + ' ' : '') + d.number,
@@ -442,7 +455,13 @@ function DianResultsView() {
     },
     { key: 'tercero', header: 'Tercero', render: (d) => d.thirdPartyName || '—', sortValue: (d) => d.thirdPartyName },
     { key: 'nit', header: 'NIT', render: (d) => formatNit(d.nit), sortValue: (d) => d.nit },
-    { key: 'valor', header: 'Valor', render: (d) => formatMoney(d.amount), sortValue: (d) => d.amount, align: 'right' },
+    {
+      key: 'valor',
+      header: 'Valor',
+      render: (d) => formatMoney(kindSign(dianDocKind(d)) * d.amount),
+      sortValue: (d) => kindSign(dianDocKind(d)) * d.amount,
+      align: 'right',
+    },
     {
       key: 'score',
       header: 'Confianza',
@@ -481,6 +500,17 @@ function DianResultsView() {
           <button className="btn" onClick={backToDianImport}>
             <IconUpload size={14} /> Cambiar archivos
           </button>
+          <button
+            className="btn"
+            onClick={() =>
+              exportDianCross(dianDataset.rows, dianLedgerDataset.rows, dianResult, {
+                dianFile: dianDataset.fileName,
+                ledgerFile: dianLedgerDataset.fileName,
+              })
+            }
+          >
+            <IconDownload size={14} /> Exportar cruce a Excel
+          </button>
           <button className="btn primary" onClick={() => void runDian()}>
             <IconRefresh size={14} /> Volver a conciliar
           </button>
@@ -509,6 +539,15 @@ function DianResultsView() {
         </div>
         <Field label="Buscar" width="lg">
           <input placeholder="Tercero, NIT, número de documento…" value={search} onChange={(e) => setSearch(e.target.value)} />
+        </Field>
+        <Field label="Tipo" width="md">
+          <select value={tipo} onChange={(e) => setTipo(e.target.value as DocKind | 'todos')}>
+            <option value="todos">Todos</option>
+            <option value="FACTURA">Facturas</option>
+            <option value="NOTA_CREDITO">Notas crédito</option>
+            <option value="NOTA_DEBITO">Notas débito</option>
+            <option value="DOC_SOPORTE">Documentos soporte</option>
+          </select>
         </Field>
         <Field label="Estado" width="md">
           <select value={estado} onChange={(e) => setEstado(e.target.value as DianMatchStatus | 'todos')}>
