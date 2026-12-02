@@ -14,6 +14,7 @@ import * as XLSX from 'xlsx';
 import type { DianMatch, DianReconciliationResult, DianTx, LedgerTx } from '../types';
 import { DIAN_STATUS_LABEL } from '../types';
 import { formatNit } from '../normalize/nit';
+import { isSelfWithholding, isSettlementLine } from '../reconciliation/dianTaxes';
 import { dianDocKind, DOC_KIND_LABEL, kindSign, ledgerDocKind, type DocKind } from '../reconciliation/dianDocKind';
 import { normalizeRef } from '../normalize/text';
 
@@ -76,6 +77,12 @@ export function buildDianCrossRows(dian: DianTx[], ledger: LedgerTx[], result: D
     }
     return undefined;
   };
+  // Líneas contables que llevan el número de cada documento DIAN.
+  const linkedByDian = new Map<string, LedgerTx[]>();
+  for (const [lid, did] of result.ledgerDocLink ?? []) {
+    const l = ledgerById.get(lid);
+    if (l) linkedByDian.set(did, [...(linkedByDian.get(did) ?? []), l]);
+  }
   const fmt = (t: number) => {
     const d = new Date(t);
     return String(d.getDate()).padStart(2, '0') + '/' + String(d.getMonth() + 1).padStart(2, '0') + '/' + d.getFullYear();
@@ -101,7 +108,20 @@ export function buildDianCrossRows(dian: DianTx[], ledger: LedgerTx[], result: D
     }
     const cents = m?.reasons.find((x) => x.code === 'VALOR_EXACTO' && /centavos/.test(x.label));
     if (cents) detail.push(cents.label);
-    if (!l && status === 'NO_CONCILIADO') detail.push('No está en la contabilidad');
+    const linked = linkedByDian.get(d.id) ?? [];
+    if (!l && linked.length) {
+      const desc = linked
+        .map((x) => lineLabel(x) + ' ' + Math.abs(x.amount).toLocaleString('es-CO') + ' (cuenta ' + x.accountCode + ', ' + x.documentNumber + ')')
+        .join(' + ');
+      if (linked.some(isSettlementLine)) {
+        detail.push('En contabilidad está como ' + desc + ', pero el valor no coincide: revise el valor registrado');
+      } else {
+        detail.push(
+          'En contabilidad sólo aparece ' + desc + '. Falta la línea de la cuenta por ' + (linked.some(isSelfWithholding) ? 'cobrar (13)' : 'pagar o cobrar') +
+            ' de ese comprobante: revise que el auxiliar cargado incluya todas las cuentas',
+        );
+      }
+    } else if (!l && status === 'NO_CONCILIADO') detail.push('No está en la contabilidad');
     if (status === 'NO_VALIDO') detail.push('Documento ' + (d.statusRaw || 'no válido') + ' ante la DIAN');
     if (m && m.daysDiff !== null && Math.abs(m.daysDiff) > 0) detail.push(Math.abs(m.daysDiff) + ' día(s) entre la emisión y el registro');
 
@@ -136,6 +156,8 @@ export function buildDianCrossRows(dian: DianTx[], ledger: LedgerTx[], result: D
     // es claramente una factura o nota (no pagos, cruces ni ajustes).
     const lk = ledgerDocKind(l);
     if (status === 'FUERA_DE_ALCANCE' && !lk) continue;
+    // Línea de impuesto que ya quedó explicada en la fila del documento DIAN.
+    if (result.ledgerDocLink?.has(l.id) && !isSettlementLine(l)) continue;
     const kind = lk ?? 'FACTURA';
     const sign = kindSign(kind);
     rows.push({
@@ -180,6 +202,12 @@ function ledgerMissingReason(
   similar?: DianTx,
 ): string {
   const parts: string[] = ['No está en la DIAN'];
+  if (!isSettlementLine(l)) {
+    parts.push(
+      'es una línea de ' + lineLabel(l).toLowerCase() + ' del comprobante ' + l.documentNumber +
+        ', no una factura: la factura es la línea de la cuenta por pagar o cobrar de ese comprobante (revise que esté en el auxiliar cargado)',
+    );
+  }
   if (similar) {
     parts.push(
       'En la DIAN hay un documento con ese número (' + (similar.prefix ? similar.prefix + ' ' : '') + similar.number + ') a nombre de ' +
@@ -202,6 +230,17 @@ function ledgerMissingReason(
   if (/^\d{1,2}[/-]\d{1,2}[/-]\d{2,4}$/.test(inv)) parts.push('El número de factura registrado (' + inv + ') es una fecha');
   if (l.description) parts.push(l.description);
   return parts.join(' · ');
+}
+
+/** Nombre de la línea contable para los mensajes. */
+function lineLabel(l: LedgerTx): string {
+  if (isSelfWithholding(l)) return 'Autorretención';
+  const a = String(l.accountCode ?? '');
+  if (/^2408/.test(a)) return 'IVA';
+  if (/^2365|^135515/.test(a)) return 'Retención en la fuente';
+  if (/^2367|^135517/.test(a)) return 'Retención de IVA';
+  if (/^2368|^135518/.test(a)) return 'Retención de ICA';
+  return 'Registro';
 }
 
 const MONEY = '#,##0;(#,##0);-';

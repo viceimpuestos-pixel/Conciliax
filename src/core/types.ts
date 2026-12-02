@@ -423,6 +423,12 @@ export interface DianReconciliationResult {
   byLedger: Map<string, DianMatch>;
   dianStatus: Map<string, DianMatchStatus>;
   ledgerStatus: Map<string, DianMatchStatus>;
+  /**
+   * Líneas contables sin cruce que llevan el número de un documento DIAN del
+   * mismo tercero (p. ej. la autorretención del comprobante FV-25677-BQF →
+   * factura 25677). ledgerId → dianId.
+   */
+  ledgerDocLink?: Map<string, string>;
   unmatchedDian: string[];
   unmatchedLedger: string[];
   ignoredDian: Set<string>;
