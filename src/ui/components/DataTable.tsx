@@ -35,6 +35,8 @@ interface Props<T> {
   emptyDescription?: ReactNode;
   /** Nombre base del archivo si se permite exportar. */
   exportName?: string;
+  /** Texto del botón de exportar (por defecto "Excel"). */
+  exportLabel?: string;
   toolbar?: ReactNode;
   maxHeight?: boolean;
   initialSort?: { key: string; dir: 'asc' | 'desc' };
@@ -51,6 +53,7 @@ export function DataTable<T>({
   emptyTitle = 'Sin registros',
   emptyDescription,
   exportName,
+  exportLabel,
   toolbar,
   maxHeight = true,
   initialSort,
@@ -177,7 +180,7 @@ export function DataTable<T>({
 
         {exportName && (
           <button className="btn xs" onClick={doExport} title="Exportar a Excel lo que está en pantalla">
-            <IconDownload size={13} /> Excel
+            <IconDownload size={13} /> {exportLabel ?? 'Excel'}
           </button>
         )}
 

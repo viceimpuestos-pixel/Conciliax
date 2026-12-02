@@ -437,14 +437,16 @@ function DianResultsView() {
       header: 'Estado',
       render: (d) => <DianStatusBadge status={dianResult.dianStatus.get(d.id) ?? 'NO_CONCILIADO'} />,
       sortValue: (d) => dianResult.dianStatus.get(d.id) ?? '',
+      exportValue: (d) => DIAN_STATUS_LABEL[dianResult.dianStatus.get(d.id) ?? 'NO_CONCILIADO'],
       width: 170,
     },
-    { key: 'fecha', header: 'Fecha', render: (d) => formatDate(d.issueDate), sortValue: (d) => d.issueDate?.getTime() ?? 0, nowrap: true },
+    { key: 'fecha', header: 'Fecha', render: (d) => formatDate(d.issueDate), sortValue: (d) => d.issueDate?.getTime() ?? 0, exportValue: (d) => formatDate(d.issueDate), nowrap: true },
     {
       key: 'tipo',
       header: 'Tipo',
       render: (d) => DOC_KIND_LABEL[dianDocKind(d)],
       sortValue: (d) => dianDocKind(d),
+      exportValue: (d) => DOC_KIND_LABEL[dianDocKind(d)],
       nowrap: true,
     },
     {
@@ -452,9 +454,10 @@ function DianResultsView() {
       header: 'Documento',
       render: (d) => (d.prefix ? d.prefix + ' ' : '') + d.number,
       sortValue: (d) => d.documentKey,
+      exportValue: (d) => (d.prefix ? d.prefix + ' ' : '') + d.number,
     },
     { key: 'tercero', header: 'Tercero', render: (d) => d.thirdPartyName || '—', sortValue: (d) => d.thirdPartyName },
-    { key: 'nit', header: 'NIT', render: (d) => formatNit(d.nit), sortValue: (d) => d.nit },
+    { key: 'nit', header: 'NIT', render: (d) => formatNit(d.nit), sortValue: (d) => d.nit, exportValue: (d) => formatNit(d.nit) },
     {
       key: 'valor',
       header: 'Valor',
@@ -467,6 +470,7 @@ function DianResultsView() {
       header: 'Confianza',
       render: (d) => <ScoreMeter score={dianResult.byDian.get(d.id)?.score ?? 0} />,
       sortValue: (d) => dianResult.byDian.get(d.id)?.score ?? -1,
+      exportValue: (d) => dianResult.byDian.get(d.id)?.score ?? '',
     },
   ];
 
@@ -476,14 +480,21 @@ function DianResultsView() {
       header: 'Estado',
       render: (l) => <DianStatusBadge status={dianResult.ledgerStatus.get(l.id) ?? 'NO_CONCILIADO'} />,
       sortValue: (l) => dianResult.ledgerStatus.get(l.id) ?? '',
+      exportValue: (l) => DIAN_STATUS_LABEL[dianResult.ledgerStatus.get(l.id) ?? 'NO_CONCILIADO'],
       width: 170,
     },
-    { key: 'fecha', header: 'Fecha', render: (l) => formatDate(l.date), sortValue: (l) => l.date?.getTime() ?? 0, nowrap: true },
+    { key: 'fecha', header: 'Fecha', render: (l) => formatDate(l.date), sortValue: (l) => l.date?.getTime() ?? 0, exportValue: (l) => formatDate(l.date), nowrap: true },
     { key: 'doc', header: 'Documento', render: (l) => l.documentNumber || '—', sortValue: (l) => l.documentNumber },
     { key: 'tercero', header: 'Tercero', render: (l) => l.thirdPartyName || '—', sortValue: (l) => l.thirdPartyName },
-    { key: 'nit', header: 'NIT', render: (l) => formatNit(l.thirdPartyId), sortValue: (l) => l.thirdPartyId },
+    { key: 'nit', header: 'NIT', render: (l) => formatNit(l.thirdPartyId), sortValue: (l) => l.thirdPartyId, exportValue: (l) => formatNit(l.thirdPartyId) },
     { key: 'desc', header: 'Descripción', render: (l) => l.description || '—', sortValue: (l) => l.description },
-    { key: 'valor', header: 'Valor', render: (l) => formatMoney(Math.abs(l.amount)), sortValue: (l) => Math.abs(l.amount), align: 'right' },
+    {
+      key: 'valor',
+      header: 'Valor',
+      render: (l) => formatMoney(kindSign(ledgerDocKind(l)) * Math.abs(l.amount)),
+      sortValue: (l) => kindSign(ledgerDocKind(l)) * Math.abs(l.amount),
+      align: 'right',
+    },
   ];
 
   return (
@@ -501,7 +512,7 @@ function DianResultsView() {
             <IconUpload size={14} /> Cambiar archivos
           </button>
           <button
-            className="btn"
+            className="btn primary"
             onClick={() =>
               exportDianCross(dianDataset.rows, dianLedgerDataset.rows, dianResult, {
                 dianFile: dianDataset.fileName,
@@ -511,7 +522,7 @@ function DianResultsView() {
           >
             <IconDownload size={14} /> Exportar cruce a Excel
           </button>
-          <button className="btn primary" onClick={() => void runDian()}>
+          <button className="btn" onClick={() => void runDian()}>
             <IconRefresh size={14} /> Volver a conciliar
           </button>
         </div>
@@ -568,6 +579,7 @@ function DianResultsView() {
           rowKey={(d) => d.id}
           onRowClick={setOpenDoc}
           exportName="Conciliax_DIAN"
+          exportLabel="Excel (sólo esta tabla)"
           emptyTitle="Sin documentos que coincidan con el filtro"
         />
       ) : (
@@ -577,6 +589,7 @@ function DianResultsView() {
           rowKey={(l) => l.id}
           onRowClick={setOpenLedger}
           exportName="Conciliax_Auxiliar_DIAN"
+          exportLabel="Excel (sólo esta tabla)"
           emptyTitle="Sin registros que coincidan con el filtro"
         />
       )}

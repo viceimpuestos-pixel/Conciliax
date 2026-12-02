@@ -135,6 +135,23 @@ const REJECTED: DianPairScore = {
   viable: false,
 };
 
+/**
+ * ¿Dos valores difieren sólo por un error de digitación? Compara los pesos
+ * (sin centavos): un único dígito distinto, o dos dígitos vecinos invertidos.
+ */
+export function digitTypo(a: number, b: number): string | null {
+  const x = String(Math.round(Math.abs(a)));
+  const y = String(Math.round(Math.abs(b)));
+  if (x === y || x.length !== y.length || x.length < 3) return null;
+  const diffs: number[] = [];
+  for (let i = 0; i < x.length; i++) if (x[i] !== y[i]) diffs.push(i);
+  if (diffs.length === 1) return 'un dígito distinto';
+  if (diffs.length === 2 && diffs[1] === diffs[0] + 1 && x[diffs[0]] === y[diffs[1]] && x[diffs[1]] === y[diffs[0]]) {
+    return 'dos dígitos invertidos';
+  }
+  return null;
+}
+
 /** Contexto opcional del par: las demás líneas del mismo comprobante contable. */
 export interface DianPairContext {
   voucher?: LedgerTx[];
@@ -224,7 +241,10 @@ export function scoreDianPair(doc: DianTx, ledger: LedgerTx, cfg: DianConfig, ct
     docMatched && grossDiff > 0.01
       ? explainTaxes(doc, ledger, ctx.voucher, grossDiff)
       : { withholdings: [] as DianWithholding[], netDiff: grossDiff, ledgerIva: ctx.voucher ? voucherTaxes(ctx.voucher).iva : null };
-  const amountDiff = tax.netDiff;
+  // La DIAN reporta centavos (1.273.568,40) y la contabilidad suele ir en
+  // pesos: hasta 1 peso de diferencia es redondeo, no diferencia de valor.
+  const centavos = Math.abs(tax.netDiff) > 0.01 && Math.abs(tax.netDiff) <= 1;
+  const amountDiff = centavos ? 0 : tax.netDiff;
   const absDiff = Math.abs(amountDiff);
   const whLabel = tax.withholdings
     .map((x) => x.label + ' ' + x.amount.toLocaleString('es-CO') + (x.inferred ? ' (deducida)' : ''))
@@ -234,7 +254,11 @@ export function scoreDianPair(doc: DianTx, ledger: LedgerTx, cfg: DianConfig, ct
   if (tax.withholdings.length && absDiff <= 0.01) {
     add('VALOR_NETO_RETENCIONES', 'Total factura − retenciones = valor contabilizado (' + whLabel + ')', w.amount);
   } else if (absDiff <= 0.01) {
-    add('VALOR_EXACTO', 'Valor exacto', w.amount);
+    add(
+      'VALOR_EXACTO',
+      centavos ? 'Valor exacto (diferencia de centavos: ' + Math.abs(tax.netDiff).toLocaleString('es-CO') + ')' : 'Valor exacto',
+      w.amount,
+    );
   } else if (absDiff <= tolerance) {
     const closeness = tolerance > 0 ? 1 - absDiff / tolerance : 0;
     add('VALOR_APROX', 'Valor aproximado (diferencia de ' + absDiff.toLocaleString('es-CO') + ')', w.amount * Math.max(0, closeness));
@@ -245,6 +269,21 @@ export function scoreDianPair(doc: DianTx, ledger: LedgerTx, cfg: DianConfig, ct
         'Diferencia de valor de ' + absDiff.toLocaleString('es-CO') + (tax.withholdings.length ? ' después de ' + whLabel : ''),
       points: 0,
     });
+  }
+
+  // Error de digitación: mismo número con un dígito cambiado (89.158 vs 80.158)
+  // o dos dígitos vecinos invertidos (12.345 vs 12.435).
+  if (absDiff > 1) {
+    const typo = digitTypo(doc.amount - tax.withholdings.reduce((a, x) => a + x.amount, 0), ledgerAbs);
+    if (typo) {
+      reasons.push({
+        code: 'POSIBLE_DIGITACION',
+        label:
+          'Posible error de digitación: ' + typo + ' (DIAN ' + Math.round(doc.amount).toLocaleString('es-CO') +
+          ' vs. contabilidad ' + Math.round(ledgerAbs).toLocaleString('es-CO') + ')',
+        points: 0,
+      });
+    }
   }
 
   // IVA: el del comprobante contable (2408) contra el de la factura electrónica.

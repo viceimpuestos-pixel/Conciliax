@@ -50,6 +50,36 @@ function observation(status: string, m: DianMatch | undefined): string {
 export function buildDianCrossRows(dian: DianTx[], ledger: LedgerTx[], result: DianReconciliationResult): DianCrossRow[] {
   const ledgerById = new Map(ledger.map((l) => [l.id, l]));
   const rows: DianCrossRow[] = [];
+  // Período que cubre el reporte DIAN: un registro contable fuera de ese rango
+  // no puede estar en el reporte (hay que descargar el período correcto).
+  const dianTimes = dian.map((d) => d.issueDate?.getTime()).filter((t): t is number => typeof t === 'number');
+  // Meses completos que cubre el reporte (del primer día del primer mes al
+  // último día del último mes).
+  const minT = dianTimes.length ? new Date(Math.min(...dianTimes)) : null;
+  const maxT = dianTimes.length ? new Date(Math.max(...dianTimes)) : null;
+  const dianFrom = minT ? new Date(minT.getFullYear(), minT.getMonth(), 1).getTime() : null;
+  const dianTo = maxT ? new Date(maxT.getFullYear(), maxT.getMonth() + 1, 0, 23, 59, 59).getTime() : null;
+  // Documentos DIAN por número (sin prefijo), para detectar NIT distinto.
+  const byNumber = new Map<string, DianTx[]>();
+  for (const d of dian) {
+    for (const k of [normalizeRef(d.number), d.documentKey]) {
+      if (k && k.length >= 3) byNumber.set(k, [...(byNumber.get(k) ?? []), d]);
+    }
+  }
+  const sameNumber = (l: LedgerTx): DianTx | undefined => {
+    const keys = [l.invoiceNumber, ...(l.description.match(/FACTURA:?\s*([A-Z0-9-]+)/i)?.slice(1) ?? [])]
+      .map((x) => normalizeRef(x ?? ''))
+      .filter((k) => k.length >= 4);
+    for (const k of keys) {
+      const hit = byNumber.get(k)?.find((d) => !result.byDian.has(d.id) || d.nit !== l.thirdPartyId);
+      if (hit) return hit;
+    }
+    return undefined;
+  };
+  const fmt = (t: number) => {
+    const d = new Date(t);
+    return String(d.getDate()).padStart(2, '0') + '/' + String(d.getMonth() + 1).padStart(2, '0') + '/' + d.getFullYear();
+  };
 
   for (const d of dian) {
     const kind = dianDocKind(d);
@@ -65,6 +95,12 @@ export function buildDianCrossRows(dian: DianTx[], ledger: LedgerTx[], result: D
     if (m?.ledgerIva !== undefined && m.ledgerIva !== null && d.tax > 0 && Math.abs(m.ledgerIva - d.tax) > 1) {
       detail.push('IVA contabilizado ' + m.ledgerIva.toLocaleString('es-CO') + ' vs. IVA factura ' + d.tax.toLocaleString('es-CO'));
     }
+    for (const code of ['VALOR_DIFERENTE', 'VALOR_APROX', 'POSIBLE_DIGITACION']) {
+      const reason = m?.reasons.find((x) => x.code === code);
+      if (reason) detail.push(reason.label);
+    }
+    const cents = m?.reasons.find((x) => x.code === 'VALOR_EXACTO' && /centavos/.test(x.label));
+    if (cents) detail.push(cents.label);
     if (!l && status === 'NO_CONCILIADO') detail.push('No está en la contabilidad');
     if (status === 'NO_VALIDO') detail.push('Documento ' + (d.statusRaw || 'no válido') + ' ante la DIAN');
     if (m && m.daysDiff !== null && Math.abs(m.daysDiff) > 0) detail.push(Math.abs(m.daysDiff) + ' día(s) entre la emisión y el registro');
@@ -117,9 +153,7 @@ export function buildDianCrossRows(dian: DianTx[], ledger: LedgerTx[], result: D
       retenciones: null,
       diferencia: r2(-sign * Math.abs(l.amount)),
       observacion: status === 'IGNORADO' ? 'Ignorado' : 'No conciliado',
-      detalle:
-        (status === 'FUERA_DE_ALCANCE' ? 'No está en la DIAN (el tercero no tiene documentos en el reporte)' : 'No está en la DIAN') +
-        (l.description ? ' · ' + l.description : ''),
+      detalle: ledgerMissingReason(l, status, dianFrom, dianTo, fmt, sameNumber(l)),
       kind,
       origen: 'CONTABILIDAD',
     });
@@ -131,6 +165,43 @@ export function buildDianCrossRows(dian: DianTx[], ledger: LedgerTx[], result: D
       normalizeRef(a.dianDoc || a.contabDoc).localeCompare(normalizeRef(b.dianDoc || b.contabDoc)),
   );
   return rows;
+}
+
+/**
+ * Por qué un registro contable no tiene documento DIAN, con lo que hay que
+ * revisar en cada caso.
+ */
+function ledgerMissingReason(
+  l: LedgerTx,
+  status: string,
+  from: number | null,
+  to: number | null,
+  fmt: (t: number) => string,
+  similar?: DianTx,
+): string {
+  const parts: string[] = ['No está en la DIAN'];
+  if (similar) {
+    parts.push(
+      'En la DIAN hay un documento con ese número (' + (similar.prefix ? similar.prefix + ' ' : '') + similar.number + ') a nombre de ' +
+        (similar.thirdPartyName || 'otro tercero') + ' (NIT ' + formatNit(similar.nit) + '): revise el NIT o el número registrado',
+    );
+  }
+  const t = l.date?.getTime();
+  // Un día de margen: el reporte va por fecha de emisión y el registro puede ir después.
+  if (t !== undefined && from !== null && to !== null && (t < from || t > to)) {
+    parts.push('fecha fuera del período del reporte DIAN (' + fmt(from) + ' a ' + fmt(to) + '): descargue el reporte de ese período');
+  } else if (status === 'FUERA_DE_ALCANCE') {
+    parts.push(
+      'el tercero no aparece en el reporte DIAN. Si es persona no obligada a facturar, el soporte es un documento soporte que emite Asercol ' +
+        '(sale en el reporte de documentos EMITIDOS, no en el de recibidos). Si es factura electrónica, verifique el NIT y que el proveedor la haya transmitido',
+    );
+  } else {
+    parts.push('el tercero tiene documentos en el reporte DIAN, pero ninguno coincide con este registro: revise número y valor de la factura');
+  }
+  const inv = (l.invoiceNumber || '').trim();
+  if (/^\d{1,2}[/-]\d{1,2}[/-]\d{2,4}$/.test(inv)) parts.push('El número de factura registrado (' + inv + ') es una fecha');
+  if (l.description) parts.push(l.description);
+  return parts.join(' · ');
 }
 
 const MONEY = '#,##0;(#,##0);-';

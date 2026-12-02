@@ -80,3 +80,56 @@ describe('notas crédito en el motor', () => {
     expect(result.byDian.has(dian.rows[0].id)).toBe(false);
   });
 });
+
+describe('casos reales de noviembre', () => {
+  const { dian, ledger, result } = build(
+    [
+      ['Factura electrónica', '890112394', 'COOPERATIVA DE TRANSPORTADORES DE VILLA ANDALUCIA', 'FEB', '4720', '25/11/2026', 1273568.4, 19068],
+      ['Factura electrónica', '830095213', 'ORGANIZACION TERPEL S.A.', 'G571', '119387', '26/11/2026', 89158, 0],
+      ['Factura electrónica', '806005346', 'TERMINAL DE CONTENEDORES DE CARTAGENA', 'TC', '13152893', '03/11/2026', 2687080, 0],
+    ],
+    [
+      ['26/11/2026', '22050505', '890112394', 'COOPERATIVA DE TRANSPORTADORES DE VILLA ANDALUCIA', 'FC-192412-0', 'CUENTA POR PAGAR, FACTURA: FEB4720', 0, 1273568],
+      ['27/11/2026', '22050505', '830095213', 'ORGANIZACION TERPEL S.A.', 'FC-353550-0', 'CUENTA POR PAGAR, FACTURA: G571 - 119387', 0, 80158],
+      ['03/11/2026', '22050501', '800084048', 'SOCIEDAD PORTUARIA TERMINAL DE CONTENEDORES', 'FC-175778-0', 'CUENTA POR PAGAR, FACTURA: 13152893, DO: 269419141', 0, 2687080],
+      ['03/11/2026', '22050505', '66824764', 'MARIA FERNANDA RAMIREZ CALERO', 'FC-175779-0', 'CUENTA POR PAGAR, FACTURA: 031126, DO: null', 0, 70000],
+      ['15/08/2026', '22050505', '12185315', 'RICARDO GARZON AVILES', 'FC-100000-0', 'CUENTA POR PAGAR, FACTURA: 15/08/2026', 0, 751898],
+    ],
+  );
+  const rows = buildDianCrossRows(dian.rows, ledger.rows, result);
+  const doc = (n: string) => rows.find((r) => r.dianDoc === n)!;
+  const contab = (n: string) => rows.find((r) => !r.dianDoc && r.contabDoc.startsWith(n))!;
+
+  it('centavos de la DIAN no son diferencia de valor (FEB 4720)', () => {
+    expect(doc('FEB 4720').observacion).toBe('Conciliado');
+    expect(doc('FEB 4720').detalle).toContain('centavos');
+  });
+
+  it('señala el posible error de digitación (Terpel 89.158 vs 80.158)', () => {
+    const t = doc('G571 119387');
+    expect(t.observacion).toBe('Diferencia de valor');
+    expect(t.diferencia).toBe(9000);
+    expect(t.detalle).toContain('Posible error de digitación');
+  });
+
+  it('mismo número de factura en la DIAN a nombre de otro NIT', () => {
+    expect(contab('FC-175778-0').detalle).toContain('En la DIAN hay un documento con ese número');
+  });
+
+  it('tercero sin documentos en la DIAN: explica el documento soporte', () => {
+    expect(contab('FC-175779-0').detalle).toContain('documento soporte');
+  });
+
+  it('registro fuera del período del reporte DIAN', () => {
+    expect(contab('FC-100000-0').detalle).toContain('fuera del período');
+  });
+});
+
+describe('digitTypo', () => {
+  it('detecta un dígito cambiado o dos invertidos', async () => {
+    const { digitTypo } = await import('../src/core/reconciliation/dianEngine');
+    expect(digitTypo(89158, 80158)).toBe('un dígito distinto');
+    expect(digitTypo(12345, 12435)).toBe('dos dígitos invertidos');
+    expect(digitTypo(1709145, 1651695)).toBeNull();
+  });
+});
