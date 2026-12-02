@@ -33,6 +33,7 @@ import { daysBetween } from '../normalize/dates';
 import { calcDV, nitEquals } from '../normalize/nit';
 import { nameSimilarity, normalizeRef, refMatches } from '../normalize/text';
 import { explainTaxes, voucherTaxes } from './dianTaxes';
+import { dianDocKind, kindsCompatible, ledgerDocKind } from './dianDocKind';
 import type { DianWithholding } from '../types';
 
 /* ------------------------------------------------------------------ */
@@ -160,6 +161,8 @@ export function scoreDianPair(doc: DianTx, ledger: LedgerTx, cfg: DianConfig, ct
   // marcaría como "diferencia de valor" un cruce exacto cuyo lado contable
   // resultó negativo.
   const ledgerAbs = Math.abs(ledger.amount);
+  // Una nota crédito nunca se cruza contra una factura (ni al revés).
+  if (!kindsCompatible(dianDocKind(doc), ledgerDocKind(ledger))) return REJECTED;
   const grossDiff = Math.round((doc.amount - ledgerAbs) * 100) / 100;
   const tolerance = Math.max(t.amountAbsolute, (doc.amount * t.amountPercent) / 100);
   // Ventana ampliada: un documento puede diferir bastante en valor y seguir
