@@ -3,6 +3,7 @@
  * listo para conciliar, junto con validaciones y estadísticas.
  */
 
+import { openingAndClosing } from '../analytics/balanceOrder';
 import type {
   LedgerAccount,
   BankTx,
@@ -262,8 +263,9 @@ export function buildBankDataset(
 
   // Sin fila de saldo inicial pero con columna de saldo: saldo antes del primer movimiento.
   if (openingBalance === null) {
-    const first = rows.find((r) => r.balance !== null && Number.isFinite(r.balance));
-    if (first) openingBalance = round2((first.balance as number) - first.amount);
+    // Se usa el orden cronológico real: el extracto puede venir con lo más
+    // reciente arriba, y entonces la primera fila del archivo es la última.
+    openingBalance = openingAndClosing(rows).opening;
   }
 
   if (noDate.length) {
