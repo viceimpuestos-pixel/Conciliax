@@ -4,6 +4,7 @@
 
 import type { BankTx, LedgerTx, MatchStatus, ReconciliationResult } from '../types';
 import { round2 } from '../normalize/money';
+import { chronologicalWithBalance } from './balanceOrder';
 
 /**
  * Cómo se obtuvo el saldo del banco:
@@ -110,20 +111,15 @@ export function computeKpis(
   }
 
   // Saldo bancario: si el extracto trae columna de saldo, se usa el último valor.
-  const withBalance = bank.filter((b) => b.balance !== null && Number.isFinite(b.balance));
-  const ordered = withBalance
-    .slice()
-    .sort((a, b) => (a.date?.getTime() ?? 0) - (b.date?.getTime() ?? 0) || a.rowIndex - b.rowIndex);
+  // El orden respeta extractos descendentes y varios movimientos el mismo día.
+  const ordered = chronologicalWithBalance(bank);
   const netoBanco = round2(ingresosBanco - egresosBanco);
   const netoContable = round2(ledger.reduce((acc, l) => acc + l.amount, 0));
 
   // Saldo contable: si el auxiliar trae columna de saldo, se usa el último valor
   // (igual que el banco). Comparar un saldo final contra un neto de período habría
   // inflado artificialmente la diferencia cuando el auxiliar no arranca en cero.
-  const ledgerWithBalance = ledger.filter((l) => l.balance !== null && Number.isFinite(l.balance));
-  const ledgerOrdered = ledgerWithBalance
-    .slice()
-    .sort((a, b) => (a.date?.getTime() ?? 0) - (b.date?.getTime() ?? 0) || a.rowIndex - b.rowIndex);
+  const ledgerOrdered = chronologicalWithBalance(ledger);
   const ledgerOpening =
     saldos.ledgerOpening ??
     (ledgerOrdered.length

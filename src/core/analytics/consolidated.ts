@@ -13,6 +13,7 @@
 import type { BankTx, ColumnMapping, Dataset, LedgerAccount, LedgerTx, RawSheet, ReconciliationResult } from '../types';
 import type { LoadedFile } from '../parsing/loadFile';
 import { bankAccountHint } from '../parsing/loadFile';
+import { chronologicalWithBalance } from './balanceOrder';
 import { detectMapping } from '../parsing/columnMap';
 import {
   accountKey,
@@ -109,9 +110,7 @@ export interface ConsolidatedInput {
 }
 
 function finalLedgerBalance(rows: LedgerTx[], opening: number | null): number {
-  const withBal = rows
-    .filter((r) => r.balance !== null && Number.isFinite(r.balance))
-    .sort((a, b) => (a.date?.getTime() ?? 0) - (b.date?.getTime() ?? 0) || a.rowIndex - b.rowIndex);
+  const withBal = chronologicalWithBalance(rows);
   if (withBal.length) return round2(withBal[withBal.length - 1].balance as number);
   return round2((opening ?? 0) + rows.reduce((a, r) => a + r.amount, 0));
 }
