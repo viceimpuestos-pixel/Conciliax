@@ -44,7 +44,8 @@ export interface ParsedStatement {
   rejected: number;
 }
 
-const MONEY = /^-?\$?\s?\d{1,3}(?:[.,]\d{3})*(?:[.,]\d{2})$|^-?\d+[.,]\d{2}$/;
+// Incluye ".00": algunos bancos imprimen así el saldo en cero.
+const MONEY = /^-?\$?\s?\d{1,3}(?:[.,]\d{3})*(?:[.,]\d{2})$|^-?\d+[.,]\d{2}$|^-?[.,]\d{2}$/;
 const DATE_FULL = /^(\d{1,2})[/\-](\d{1,2})[/\-](20\d{2})$/;
 const DATE_ISO = /^(20\d{2})[/\-](\d{1,2})[/\-](\d{1,2})$/;
 const DATE_DM = /^(\d{1,2})[/\-](\d{1,2})$/;
@@ -83,6 +84,9 @@ function statementPeriod(text: string): { year: number | null; month: number | n
   const t = normalizeText(text);
   const corte = text.match(/(?:CORTE|HASTA)\s*:?\s*(\d{1,2})[/\-](\d{1,2})[/\-](20\d{2})/i);
   if (corte) return { year: Number(corte[3]), month: Number(corte[2]) };
+  // Bancolombia y otros imprimen el período como "DESDE: 2026/10/31 HASTA: 2026/11/30".
+  const corteIso = text.match(/(?:CORTE|HASTA)\s*:?\s*(20\d{2})[/\-](\d{1,2})[/\-](\d{1,2})/i);
+  if (corteIso) return { year: Number(corteIso[1]), month: Number(corteIso[2]) };
   const months = ['ENERO', 'FEBRERO', 'MARZO', 'ABRIL', 'MAYO', 'JUNIO', 'JULIO', 'AGOSTO', 'SEPTIEMBRE', 'OCTUBRE', 'NOVIEMBRE', 'DICIEMBRE'];
   const named = t.match(new RegExp('\\b(' + months.join('|') + ')\\b[^0-9]{0,40}(20\\d{2})\\b'));
   if (named) return { year: Number(named[2]), month: months.indexOf(named[1]) + 1 };
