@@ -1,12 +1,26 @@
 /**
  * Normalización de valores monetarios.
  * Soporta formatos colombianos ($ 1.234.567,89), anglosajones (1,234,567.89),
- * negativos entre paréntesis, sufijos CR/DB y texto suelto.
+ * negativos entre paréntesis, sufijos CR/DB (DB = débito, negativo) y texto suelto.
  */
 
 export type DecimalHint = 'auto' | 'coma' | 'punto';
 
 const CURRENCY_NOISE = /[$€£¥]|\bCOP\b|\bUSD\b|\bPESOS?\b|\bM\/?CTE\b/gi;
+
+const SUFFIX_WORDS = /(?<![A-ZÁÉÍÓÚ])(CR|DB|CREDITO|CRÉDITO|DEBITO|DÉBITO)(?![A-ZÁÉÍÓÚ])\.?/gi;
+const SUFFIX_AT_END = /(?<![A-ZÁÉÍÓÚ])(CR|DB|CREDITO|CRÉDITO|DEBITO|DÉBITO)\.?\s*$/i;
+
+/**
+ * Indica si el valor trae el sufijo de naturaleza al final: "1.234 DB" => 'DB',
+ * "1.234 CR" => 'CR'. Devuelve null si no lo tiene (o no es texto).
+ */
+export function moneySuffix(input: unknown): 'DB' | 'CR' | null {
+  if (typeof input !== 'string') return null;
+  const m = input.trim().match(SUFFIX_AT_END);
+  if (!m) return null;
+  return m[1].toUpperCase().startsWith('D') ? 'DB' : 'CR';
+}
 
 /**
  * Convierte cualquier representación de un valor a número.
@@ -29,7 +43,9 @@ export function parseMoney(input: unknown, hint: DecimalHint = 'auto'): number {
   }
 
   s = s.replace(CURRENCY_NOISE, ' ');
-  s = s.replace(/\b(CR|DB|CREDITO|CRÉDITO|DEBITO|DÉBITO)\b/gi, ' ');
+  // Sufijo DB / DÉBITO => valor débito (negativo). CR / CRÉDITO => positivo.
+  if (moneySuffix(s) === 'DB') negative = true;
+  s = s.replace(SUFFIX_WORDS, ' ');
 
   if (s.includes('-')) negative = true;
 

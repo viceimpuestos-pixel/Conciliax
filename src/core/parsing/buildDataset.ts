@@ -17,7 +17,7 @@ import type {
   RawSheet,
   ValidationIssue,
 } from '../types';
-import { parseMoney, round2, type DecimalHint } from '../normalize/money';
+import { moneySuffix, parseMoney, round2, type DecimalHint } from '../normalize/money';
 import { parseDate, type DateOrder } from '../normalize/dates';
 import { normalizeRef, normalizeText } from '../normalize/text';
 import { normalizeNit } from '../normalize/nit';
@@ -56,7 +56,17 @@ function str(row: unknown[], mapping: ColumnMapping, key: string): string {
   return String(v).replace(/\s+/g, ' ').trim();
 }
 
-const TOTAL_ROW = /^(TOTAL|TOTALES|SUBTOTAL|SUMA|SUMAS|SALDO FINAL|SALDO INICIAL|GRAN TOTAL)\b/;
+/**
+ * Rótulos que siempre son filas de resumen (nunca un movimiento), tengan o no fecha.
+ * SALDO INICIAL / ANTERIOR se manejan aparte (ver isOpeningRow).
+ */
+const SUMMARY_ROW = /^(SALDO FINAL|SALDO ACTUAL|NUEVO SALDO|GRAN TOTAL|TOTALES|SUMAS)\b/;
+/**
+ * Rótulos que suelen ser totales pero que también aparecen al inicio de
+ * descripciones reales ("TOTAL PAGO PSE", "SUMA ASEGURADA", ...). Sólo se
+ * descartan cuando la fila no tiene fecha de movimiento.
+ */
+const TOTAL_ROW = /^(TOTAL|SUBTOTAL|SUMA)\b/;
 
 const OPENING_ROW = /^SALDO (INICIAL|ANTERIOR)\b/;
 
@@ -86,13 +96,37 @@ function openingFromRow(
   return null;
 }
 
-function looksLikeTotal(row: unknown[]): boolean {
+/**
+ * ¿La fila es un total/subtotal o una fila vacía?
+ * `hasDate` indica si la fila trae una fecha de movimiento válida: una fila
+ * fechada cuya descripción empieza por TOTAL / SUMA / SUBTOTAL es un movimiento
+ * real y no se descarta.
+ */
+function looksLikeTotal(row: unknown[], hasDate: boolean): boolean {
   const nonEmpty = row.filter((c) => c !== null && c !== undefined && String(c).trim() !== '');
   if (!nonEmpty.length) return true;
   for (const c of nonEmpty) {
-    if (typeof c === 'string' && TOTAL_ROW.test(normalizeText(c))) return true;
+    if (typeof c !== 'string') continue;
+    const t = normalizeText(c);
+    if (SUMMARY_ROW.test(t)) return true;
+    if (!hasDate && TOTAL_ROW.test(t)) return true;
   }
   return false;
+}
+
+/**
+ * Valor de saldo de una fila. En el auxiliar contable el sufijo DB/CR indica la
+ * naturaleza del saldo (no un sobregiro): se traduce a la convención de signo
+ * del auxiliar. En el extracto "DB" significa saldo deudor (sobregiro) => negativo,
+ * que es lo que ya devuelve parseMoney.
+ */
+function ledgerBalance(raw: unknown, hint: DecimalHint, debitIsInflow: boolean): number {
+  const v = parseMoney(raw, hint);
+  const suffix = moneySuffix(raw);
+  if (!suffix) return v;
+  const abs = Math.abs(v);
+  const debitNature = suffix === 'DB';
+  return debitNature === debitIsInflow ? abs : -abs;
 }
 
 /**
@@ -114,8 +148,14 @@ function resolveAmounts(
   let credit = hasCredit ? Math.abs(parseMoney(cell(row, mapping, 'credit'), hint)) : 0;
 
   if (hasAmount && debit === 0 && credit === 0) {
-    const v = parseMoney(cell(row, mapping, 'amount'), hint);
-    if (v !== 0) {
+    const raw = cell(row, mapping, 'amount');
+    const v = parseMoney(raw, hint);
+    const suffix = moneySuffix(raw);
+    if (v !== 0 && suffix) {
+      // "1.234 DB" / "1.234 CR": el sufijo dice explícitamente la columna.
+      if (suffix === 'DB') debit = Math.abs(v);
+      else credit = Math.abs(v);
+    } else if (v !== 0) {
       const inflow = positiveIsInflow ? v > 0 : v < 0;
       if (inflow) credit = Math.abs(v);
       else debit = Math.abs(v);
@@ -207,15 +247,20 @@ export function buildBankDataset(
   let openingBalance: number | null = null;
 
   sheet.rows.forEach((row, i) => {
-    if (openingBalance === null && isOpeningRow(row)) {
-      openingBalance = openingFromRow(row, mapping, opts.decimalHint, (d, c) => c - d);
-    }
-    if (opts.dropTotals && looksLikeTotal(row)) {
+    // La fila SALDO INICIAL / ANTERIOR es el saldo de apertura, nunca un movimiento.
+    if (isOpeningRow(row)) {
+      if (openingBalance === null) {
+        openingBalance = openingFromRow(row, mapping, opts.decimalHint, (d, c) => c - d);
+      }
       discardedTotals++;
       return;
     }
 
     const date = parseDate(cell(row, mapping, 'date'), opts.dateOrder);
+    if (opts.dropTotals && looksLikeTotal(row, date !== null)) {
+      discardedTotals++;
+      return;
+    }
     const { debit, credit } = resolveAmounts(row, mapping, opts.decimalHint, true);
 
     if (!date) noDate.push(i + sheet.headerRowIndex + 2);
@@ -356,13 +401,16 @@ export function buildLedgerDataset(
       if (openingBalance === null) openingBalance = ob;
       const code = accountKey(str(row, mapping, 'accountCode')) || currentHeaderAccount;
       if (code && ob !== null && !openingByAccount.has(code)) openingByAccount.set(code, ob);
-    }
-    if (opts.dropTotals && looksLikeTotal(row)) {
+      // Es saldo, no movimiento.
       discardedTotals++;
       return;
     }
 
     const date = parseDate(cell(row, mapping, 'date'), opts.dateOrder);
+    if (opts.dropTotals && looksLikeTotal(row, date !== null)) {
+      discardedTotals++;
+      return;
+    }
     // En el auxiliar, la columna única con signo positivo se interpreta como débito.
     const { debit, credit } = resolveAmounts(row, mapping, opts.decimalHint, debitIsInflow);
 
@@ -393,7 +441,7 @@ export function buildLedgerDataset(
       debit,
       credit,
       amount: round2(debitIsInflow ? debit - credit : credit - debit),
-      balance: balanceRaw === null ? null : parseMoney(balanceRaw, opts.decimalHint),
+      balance: balanceRaw === null ? null : ledgerBalance(balanceRaw, opts.decimalHint, debitIsInflow),
       raw: rawRecord(sheet, row),
     });
   });
@@ -654,7 +702,8 @@ export function buildDianDataset(
   let anulados = 0;
 
   sheet.rows.forEach((row, i) => {
-    if (opts.dropTotals && looksLikeTotal(row)) {
+    const date = parseDate(cell(row, mapping, 'issueDate'), opts.dateOrder);
+    if (opts.dropTotals && (isOpeningRow(row) || looksLikeTotal(row, date !== null))) {
       discardedTotals++;
       return;
     }
@@ -665,7 +714,6 @@ export function buildDianDataset(
       return;
     }
 
-    const date = parseDate(cell(row, mapping, 'issueDate'), opts.dateOrder);
     const amount = Math.abs(parseMoney(cell(row, mapping, 'amount'), opts.decimalHint));
     const nitRaw = str(row, mapping, 'nit');
     const nit = normalizeNit(nitRaw);
