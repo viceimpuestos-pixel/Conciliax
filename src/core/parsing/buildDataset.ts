@@ -655,11 +655,35 @@ export function buildDianDataset(
   let rechazados = 0;
   let anulados = 0;
 
+  // Reporte con NIT de emisor y de receptor: la propia empresa es el NIT que
+  // aparece en (casi) todas las filas, de un lado o del otro. El tercero de
+  // cada documento es el del otro lado.
+  const hasOther = (mapping.nitOther ?? -1) >= 0;
+  let ownNit = '';
+  if (hasOther) {
+    const freq = new Map<string, number>();
+    let n = 0;
+    for (const row of sheet.rows) {
+      const a = normalizeNit(str(row, mapping, 'nit'));
+      const b = normalizeNit(str(row, mapping, 'nitOther'));
+      if (!a && !b) continue;
+      n++;
+      for (const k of new Set([a, b])) if (k) freq.set(k, (freq.get(k) ?? 0) + 1);
+    }
+    for (const [k, c] of freq) if (c >= n * 0.5 && c > (freq.get(ownNit) ?? 0)) ownNit = k;
+  }
+
   sheet.rows.forEach((row, i) => {
     if (opts.dropTotals && looksLikeTotal(row)) {
       discardedTotals++;
       return;
     }
+
+    // Documento emitido por la propia empresa: el tercero es el receptor.
+    const useOther = hasOther && ownNit !== '' && normalizeNit(str(row, mapping, 'nit')) === ownNit &&
+      normalizeNit(str(row, mapping, 'nitOther')) !== ownNit;
+    const nitKey = useOther ? 'nitOther' : 'nit';
+    const nameKey = useOther && (mapping.thirdPartyNameOther ?? -1) >= 0 ? 'thirdPartyNameOther' : 'thirdPartyName';
 
     const documentTypeRaw = str(row, mapping, 'documentType');
     if (isNonFiscalEvent(documentTypeRaw)) {
@@ -669,7 +693,7 @@ export function buildDianDataset(
 
     const date = parseDate(cell(row, mapping, 'issueDate'), opts.dateOrder);
     const amount = Math.abs(parseMoney(cell(row, mapping, 'amount'), opts.decimalHint));
-    const nitRaw = str(row, mapping, 'nit');
+    const nitRaw = str(row, mapping, nitKey);
     const nit = normalizeNit(nitRaw);
 
     if (!date) noDate.push(i + sheet.headerRowIndex + 2);
@@ -693,7 +717,7 @@ export function buildDianDataset(
       rowIndex: i + sheet.headerRowIndex + 2,
       nit,
       nitRaw,
-      thirdPartyName: str(row, mapping, 'thirdPartyName'),
+      thirdPartyName: str(row, mapping, nameKey),
       documentType: documentTypeRaw,
       prefix,
       number,

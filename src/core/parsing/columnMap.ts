@@ -398,6 +398,36 @@ function contentScore(rows: unknown[][], col: number, type: FieldSpec['type']): 
 }
 
 /**
+ * El listado oficial de la DIAN trae el NIT y el nombre del EMISOR y del
+ * RECEPTOR. El tercero que interesa es la contraparte: el emisor en los
+ * documentos recibidos y el receptor en los emitidos. Se deja mapeado el NIT
+ * del emisor y se guarda la otra columna en `nitOther` / `thirdPartyNameOther`;
+ * al construir los datos, en cada fila se toma la que no es la propia empresa.
+ */
+function pairCounterparty(sheet: RawSheet, mapping: ColumnMapping): void {
+  const find = (who: RegExp, what: RegExp) =>
+    sheet.headers.findIndex((h) => {
+      const t = normalizeText(h);
+      return who.test(t) && what.test(t);
+    });
+  const NIT = /\b(NIT|IDENTIFICACION|NUMERO DOCUMENTO)\b/;
+  const NAME = /\b(NOMBRE|RAZON SOCIAL)\b/;
+  const EMI = /\b(EMISOR|VENDEDOR)\b/;
+  const REC = /\b(RECEPTOR|ADQUIRIENTE|ADQUIRENTE|COMPRADOR)\b/;
+  const nitE = find(EMI, NIT);
+  const nitR = find(REC, NIT);
+  if (nitE < 0 || nitR < 0) return;
+  mapping.nit = nitE;
+  mapping.nitOther = nitR;
+  const nameE = find(EMI, NAME);
+  const nameR = find(REC, NAME);
+  if (nameE >= 0 && nameR >= 0) {
+    mapping.thirdPartyName = nameE;
+    mapping.thirdPartyNameOther = nameR;
+  }
+}
+
+/**
  * Detecta automáticamente el mapeo de columnas.
  * Combina el nombre del encabezado (peso alto) con el contenido (desempate).
  */
@@ -442,6 +472,8 @@ export function detectMapping(sheet: RawSheet, kind: 'bank' | 'ledger' | 'dian')
       confidence.amount = 60;
     }
   }
+
+  if (kind === 'dian') pairCounterparty(sheet, mapping);
 
   const missingRequired = specs
     .filter((s) => s.required && mapping[s.key] === -1)
