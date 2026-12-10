@@ -122,6 +122,22 @@ export interface DianPairScore {
   viable: boolean;
 }
 
+/**
+ * NIT para agrupar líneas de un mismo tercero: sin el DV cuando viene pegado
+ * (10 dígitos cuyo último es el DV de los 9 primeros).
+ */
+function canonicalNit(nit: string | undefined | null): string {
+  const n = String(nit ?? '');
+  if (n.length === 10) {
+    const base = n.slice(0, 9);
+    if (String(calcDV(base)) === n.slice(-1)) return base;
+  }
+  return n;
+}
+
+/** Redondeo aceptado (pesos) cuando el número de factura coincide. */
+const ROUNDING_WITH_DOC = 10;
+
 const REJECTED: DianPairScore = {
   score: 0,
   reasons: [],
@@ -189,7 +205,6 @@ export function scoreDianPair(doc: DianTx, ledger: LedgerTx, cfg: DianConfig, ct
   if (Math.abs(grossDiff) > diffWindow) return REJECTED;
 
   const daysDiff = daysBetween(doc.issueDate, ledger.date);
-  if (daysDiff !== null && Math.abs(daysDiff) > t.maxDateDays) return REJECTED;
 
   const reasons: DianMatchReason[] = [];
   let points = 0;
@@ -226,6 +241,11 @@ export function scoreDianPair(doc: DianTx, ledger: LedgerTx, cfg: DianConfig, ct
     reasons.push({ code: 'DOCUMENTO_DIFERENTE', label: 'Número de documento no coincide', points: 0 });
   }
 
+  // Una factura causada mucho después de emitida sigue siendo la misma si el
+  // número coincide: la fecha sólo descarta pares sin número de documento.
+  const docMatched = reasons.some((r) => r.points > 0 && r.code.startsWith('DOCUMENTO'));
+  if (!docMatched && daysDiff !== null && Math.abs(daysDiff) > t.maxDateDays) return REJECTED;
+
   // 2. NIT --------------------------------------------------------------
   if (bothNit) {
     max += w.nit;
@@ -236,14 +256,16 @@ export function scoreDianPair(doc: DianTx, ledger: LedgerTx, cfg: DianConfig, ct
   // El total DIAN incluye IVA; la cuenta por pagar/cobrar queda neta de
   // retenciones. Si el documento coincide, la diferencia se explica con las
   // retenciones del comprobante o, en su defecto, por tarifa.
-  const docMatched = reasons.some((r) => r.points > 0 && r.code.startsWith('DOCUMENTO'));
   const tax =
     docMatched && grossDiff > 0.01
       ? explainTaxes(doc, ledger, ctx.voucher, grossDiff)
       : { withholdings: [] as DianWithholding[], netDiff: grossDiff, ledgerIva: ctx.voucher ? voucherTaxes(ctx.voucher).iva : null };
   // La DIAN reporta centavos (1.273.568,40) y la contabilidad suele ir en
   // pesos: hasta 1 peso de diferencia es redondeo, no diferencia de valor.
-  const centavos = Math.abs(tax.netDiff) > 0.01 && Math.abs(tax.netDiff) <= 1;
+  // Con el número de factura confirmado se acepta el redondeo a la decena
+  // (457.647,82 contabilizado como 457.650).
+  const roundingLimit = docMatched ? ROUNDING_WITH_DOC : 1;
+  const centavos = Math.abs(tax.netDiff) > 0.01 && Math.abs(tax.netDiff) <= roundingLimit;
   const amountDiff = centavos ? 0 : tax.netDiff;
   const absDiff = Math.abs(amountDiff);
   const whLabel = tax.withholdings
@@ -256,7 +278,10 @@ export function scoreDianPair(doc: DianTx, ledger: LedgerTx, cfg: DianConfig, ct
   } else if (absDiff <= 0.01) {
     add(
       'VALOR_EXACTO',
-      centavos ? 'Valor exacto (diferencia de centavos: ' + Math.abs(tax.netDiff).toLocaleString('es-CO') + ')' : 'Valor exacto',
+      centavos
+        ? (Math.abs(tax.netDiff) <= 1 ? 'Valor exacto (diferencia de centavos: ' : 'Valor exacto (diferencia por redondeo: ') +
+            Math.abs(tax.netDiff).toLocaleString('es-CO') + ')'
+        : 'Valor exacto',
       w.amount,
     );
   } else if (absDiff <= tolerance) {
@@ -308,6 +333,9 @@ export function scoreDianPair(doc: DianTx, ledger: LedgerTx, cfg: DianConfig, ct
       add('FECHA_EXACTA', 'Misma fecha', w.date);
     } else if (d <= t.dateWindowDays) {
       add('FECHA_RANGO', 'Diferencia de ' + d + (d === 1 ? ' día' : ' días'), w.date * (1 - d / (t.dateWindowDays + 1)));
+    } else if (docMatched && d <= t.maxDateDays) {
+      // Mismo número de factura: causarla días después de emitida es normal.
+      add('FECHA_CAUSACION', 'Causada ' + d + ' días después de emitida (mismo número de factura)', w.date * 0.7);
     } else {
       reasons.push({ code: 'FECHA_LEJANA', label: 'Diferencia de ' + d + ' días', points: 0 });
     }
@@ -347,10 +375,13 @@ function classify(
   cfg: DianConfig,
   ambiguous: boolean,
   ivaMismatch = false,
+  docMatched = false,
 ): DianMatchStatus {
   const th = cfg.thresholds;
   const significantDiff = Math.abs(amountDiff) > 0.01 || ivaMismatch;
-  const farDate = daysDiff !== null && Math.abs(daysDiff) > cfg.tolerances.dateWindowDays;
+  const farDate =
+    daysDiff !== null &&
+    Math.abs(daysDiff) > (docMatched ? cfg.tolerances.maxDateDays : cfg.tolerances.dateWindowDays);
 
   if (score < th.revision) return 'NO_CONCILIADO';
   if (significantDiff) return 'DIF_VALOR';
@@ -402,17 +433,39 @@ export function reconcileDian(input: DianReconcileInput): DianReconciliationResu
     return l.thirdPartyId + '|' + doc;
   };
 
-  // Líneas de cada comprobante contable (mismo número de documento): de ahí
-  // salen las retenciones y el IVA de la factura.
+  // Líneas de cada comprobante contable (mismo número de documento y mismo
+  // tercero): de ahí salen las retenciones y el IVA de la factura. Un
+  // comprobante puede causar facturas de varios proveedores (causación
+  // mensual, legalización de un DO): el IVA y las retenciones de un tercero
+  // no se le suman a la factura de otro. Las líneas sin NIT acompañan a la
+  // factura sólo si el comprobante es de un único tercero.
+  const voucherKey = (l: LedgerTx): string => {
+    const doc = normalizeRef(l.documentNumber);
+    if (!doc) return '';
+    return doc + '|' + canonicalNit(l.thirdPartyId);
+  };
   const vouchers = new Map<string, LedgerTx[]>();
+  const voucherNits = new Map<string, Set<string>>();
   for (const l of ledger) {
-    const k = normalizeRef(l.documentNumber);
+    const k = voucherKey(l);
     if (!k) continue;
     const arr = vouchers.get(k);
     if (arr) arr.push(l);
     else vouchers.set(k, [l]);
+    const doc = normalizeRef(l.documentNumber);
+    const nits = voucherNits.get(doc) ?? new Set<string>();
+    if (l.thirdPartyId) nits.add(canonicalNit(l.thirdPartyId));
+    voucherNits.set(doc, nits);
   }
-  const ctxOf = (l: LedgerTx): DianPairContext => ({ voucher: vouchers.get(normalizeRef(l.documentNumber)) });
+  const voucherOf = (l: LedgerTx): LedgerTx[] | undefined => {
+    const k = voucherKey(l);
+    if (!k) return undefined;
+    const own = vouchers.get(k) ?? [];
+    const doc = normalizeRef(l.documentNumber);
+    const loose = l.thirdPartyId && (voucherNits.get(doc)?.size ?? 0) === 1 ? vouchers.get(doc + '|') ?? [] : [];
+    return loose.length ? [...own, ...loose] : own;
+  };
+  const ctxOf = (l: LedgerTx): DianPairContext => ({ voucher: voucherOf(l) });
 
   const takenDian = new Set<string>();
   const takenLedger = new Set<string>();
@@ -593,7 +646,8 @@ export function reconcileDian(input: DianReconcileInput): DianReconciliationResu
     );
     const ambiguous = cfg.flagAmbiguous && competingGroups.size > 0;
 
-    const status = classify(p.s.score, p.s.amountDiff, p.s.daysDiff, cfg, ambiguous, p.s.ivaMismatch);
+    const docMatched = p.s.reasons.some((r) => r.points > 0 && r.code.startsWith('DOCUMENTO'));
+    const status = classify(p.s.score, p.s.amountDiff, p.s.daysDiff, cfg, ambiguous, p.s.ivaMismatch, docMatched);
 
     pushMatch({
       id: 'MD' + (matches.length + 1),
@@ -633,7 +687,8 @@ export function reconcileDian(input: DianReconcileInput): DianReconciliationResu
   // "fuera de alcance" en vez de inflar "sin soporte DIAN".
   const dianNitSet = new Set<string>();
   for (const d of dian) {
-    if (!notValid.has(d.id) && d.nit) dianNitSet.add(d.nit);
+    // Con y sin DV: el auxiliar puede traer el NIT de cualquiera de las dos formas.
+    if (!notValid.has(d.id) && d.nit) for (const k of nitIndexKeys(d.nit)) dianNitSet.add(k);
   }
 
   // Cobertura por partida doble: si una de las dos líneas espejo quedó
@@ -650,8 +705,8 @@ export function reconcileDian(input: DianReconcileInput): DianReconciliationResu
   const voucherCoverage = new Map<string, DianMatch>();
   for (const l of ledger) {
     const m = byLedger.get(l.id);
-    const k = normalizeRef(l.documentNumber);
-    if (m && k) voucherCoverage.set(k, m);
+    if (!m) continue;
+    for (const v of voucherOf(l) ?? []) voucherCoverage.set(v.id, m);
   }
 
   // Documentos DIAN por tercero + número (sólo dígitos): enlaza líneas sueltas
@@ -713,7 +768,7 @@ export function reconcileDian(input: DianReconcileInput): DianReconciliationResu
       ledgerStatus.set(l.id, m.status);
       continue;
     }
-    const sibling = groupCoverage.get(ledgerGroupKey(l)) ?? voucherCoverage.get(normalizeRef(l.documentNumber));
+    const sibling = groupCoverage.get(ledgerGroupKey(l)) ?? voucherCoverage.get(l.id);
     if (sibling) {
       ledgerStatus.set(l.id, sibling.status);
       ledgerCoverage.set(l.id, sibling.dianId);

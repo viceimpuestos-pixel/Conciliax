@@ -22,6 +22,9 @@ export const DOC_KIND_LABEL: Record<DocKind, string> = {
 
 const NC = /\bNOTA (DE )?CREDITO\b|\bNOTA CR\b|\bCREDIT NOTE\b|\bN C\b|\bNCE?\b|\bDEVOLUCION\b/;
 const ND = /\bNOTA (DE )?DEBITO\b|\bNOTA DB\b|\bDEBIT NOTE\b|\bN D\b|\bNDE?\b/;
+const NC_LEDGER = /\bNOTA (DE )?CREDITO\b|\bNOTA CR\b|\bCREDIT NOTE\b|\bDEVOLUCION\b/;
+const ND_LEDGER = /\bNOTA (DE )?DEBITO\b|\bNOTA DB\b|\bDEBIT NOTE\b/;
+const deaccentUpper = (x: string) => x.normalize('NFD').replace(/[\u0300-\u036f]/g, '').toUpperCase();
 const DS = /\bDOCUMENTO SOPORTE\b|\bDOC SOPORTE\b/;
 const FV = /\bFACTURA\b|\bINVOICE\b/;
 
@@ -49,9 +52,16 @@ export function ledgerDocKind(l: LedgerTx): DocKind | null {
   // "NC-3234-0", "NB-369547-0": comprobante interno del software contable
   // (nota contable, nota bancaria), no una nota crédito electrónica.
   const internal = /^[A-Z]{1,4}-\d+-\d+$/i.test(String(l.documentNumber ?? '').trim());
-  const doc = internal ? '' : normalizeText(l.documentNumber).replace(/\s/g, '');
-  if (NC.test(t) || /^NC\d/.test(doc)) return 'NOTA_CREDITO';
-  if (ND.test(t) || /^ND\d/.test(doc)) return 'NOTA_DEBITO';
+  // Sólo la sigla pegada al número ("NC162129"); "NC-55" es una nota contable.
+  const doc = internal ? '' : String(l.documentNumber ?? '').trim().toUpperCase();
+  // En la contabilidad "NC" / "ND" sueltos suelen ser "nota contable" (tipo de
+  // comprobante o "NC CAUSACION ..."): sólo cuentan como nota crédito/débito
+  // las palabras completas o una sigla pegada a su número (NC162129, NC-1001).
+  const raw = deaccentUpper([l.documentType, l.description].filter(Boolean).join(' '));
+  const ncRef = /\bNCE?-?\d{2,}/.test(raw.replace(/\bNC-\d+-\d+\b/g, ''));
+  const ndRef = /\bNDE?-?\d{2,}/.test(raw.replace(/\bND-\d+-\d+\b/g, ''));
+  if (NC_LEDGER.test(t) || ncRef || /^NC\d/.test(doc)) return 'NOTA_CREDITO';
+  if (ND_LEDGER.test(t) || ndRef || /^ND\d/.test(doc)) return 'NOTA_DEBITO';
   if (FV.test(t)) return 'FACTURA';
   return null;
 }
