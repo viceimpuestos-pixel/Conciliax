@@ -98,13 +98,16 @@ export function voucherTaxes(lines: LedgerTx[]): VoucherTaxes {
     const value = Math.round(Math.abs(l.debit - l.credit) * 100) / 100;
     if (!value) continue;
     if (kind === 'IVA') {
+      // IVA descontable (compras) va al débito; IVA generado (ventas), al
+      // crédito. Se suma con signo y al final se toma el valor absoluto, así
+      // un reverso dentro del comprobante resta en cualquiera de los dos casos.
       iva = Math.round(((iva ?? 0) + (l.debit >= l.credit ? value : -value)) * 100) / 100;
       continue;
     }
     const sign = /^135/.test(a) ? (l.debit >= l.credit ? 1 : -1) : l.credit >= l.debit ? 1 : -1;
     withholdings.push({ kind, label: LABEL[kind], amount: sign * value, account: a, inferred: false });
   }
-  return { withholdings, iva };
+  return { withholdings, iva: iva === null ? null : Math.abs(iva) };
 }
 
 /* ------------------------------------------------------------------ */
