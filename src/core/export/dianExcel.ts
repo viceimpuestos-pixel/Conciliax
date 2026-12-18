@@ -100,8 +100,21 @@ export function buildDianCrossRows(dian: DianTx[], ledger: LedgerTx[], result: D
     const status = result.dianStatus.get(d.id) ?? 'NO_CONCILIADO';
     const m = result.byDian.get(d.id);
     const l = m ? ledgerById.get(m.ledgerId) : undefined;
+    // Factura con varios conceptos: todas sus líneas, sumadas.
+    const groupLines = m ? (m.ledgerIds ?? [m.ledgerId]).map((id) => ledgerById.get(id)).filter((x): x is LedgerTx => !!x) : [];
+    const ledgerTotal = m?.ledgerAmount ?? (l ? Math.abs(l.amount) : 0);
     const ret = m?.withholdings?.length ? r2(m.withholdings.reduce((a, w) => a + w.amount, 0)) : null;
     const detail: string[] = [];
+    if (groupLines.length > 1) {
+      detail.push(
+        'Factura con ' + groupLines.length + ' conceptos: ' +
+          groupLines.map((x) => lineLabel(x) + ' ' + Math.abs(x.amount).toLocaleString('es-CO') + ' (cuenta ' + x.accountCode + ')').join(' + ') +
+          ' = ' + ledgerTotal.toLocaleString('es-CO'),
+      );
+    }
+    if (m?.comparedTo === 'BASE') {
+      detail.push('Comparado contra la base sin IVA (' + (d.amount - d.tax).toLocaleString('es-CO') + '): el auxiliar trae las cuentas de ingreso o gasto, no la cuenta por cobrar o por pagar');
+    }
     if (m?.withholdings?.length) {
       detail.push(m.withholdings.map((w) => w.label + ' ' + w.amount.toLocaleString('es-CO') + (w.inferred ? ' (deducida)' : '')).join(' + '));
     }
@@ -155,8 +168,8 @@ export function buildDianCrossRows(dian: DianTx[], ledger: LedgerTx[], result: D
       ivaDian: d.tax ? r2(sign * d.tax) : null,
       contabDoc: l ? [l.documentNumber, l.invoiceNumber].filter(Boolean).join(' · ') || l.description : '',
       fechaContable: l?.date ?? null,
-      cuenta: l?.accountCode ?? '',
-      totalContab: l ? r2(sign * Math.abs(l.amount)) : null,
+      cuenta: groupLines.length > 1 ? [...new Set(groupLines.map((x) => x.accountCode))].join(', ') : l?.accountCode ?? '',
+      totalContab: l ? r2(sign * ledgerTotal) : null,
       retenciones: ret !== null ? r2(sign * ret) : null,
       diferencia: l ? r2(sign * (m?.amountDiff ?? 0)) : r2(sign * d.amount),
       observacion: observation(status, m),

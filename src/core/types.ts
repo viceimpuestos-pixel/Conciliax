@@ -404,6 +404,20 @@ export interface DianMatch {
   grossDiff?: number;
   /** IVA contabilizado en el comprobante (cuentas 2408), si el auxiliar lo trae. */
   ledgerIva?: number | null;
+  /**
+   * Todas las líneas contables que forman el valor comparado. Una factura con
+   * varios conceptos (intermediación, almacenaje, transporte…) se registra en
+   * varias líneas con el mismo número de factura: se cruzan juntas y se suman.
+   * Incluye `ledgerId`. Ausente o de un elemento = cruce de una sola línea.
+   */
+  ledgerIds?: string[];
+  /** Suma (en valor absoluto) de las líneas de `ledgerIds`. */
+  ledgerAmount?: number;
+  /**
+   * Contra qué valor de la factura se comparó: el total (base + IVA) o la base
+   * sin IVA (cuando el auxiliar sólo trae las cuentas de ingreso o gasto).
+   */
+  comparedTo?: 'TOTAL' | 'BASE';
 }
 
 export interface DianWithholding {

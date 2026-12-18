@@ -32,7 +32,7 @@ import { duplicateIds } from './engine';
 import { daysBetween } from '../normalize/dates';
 import { calcDV, nitEquals } from '../normalize/nit';
 import { nameSimilarity, normalizeRef, refMatches } from '../normalize/text';
-import { explainTaxes, isPaymentLine, isTaxLine, voucherTaxes } from './dianTaxes';
+import { explainTaxes, isPaymentLine, isSettlementLine, isTaxLine, voucherTaxes } from './dianTaxes';
 import { dianDocKind, kindsCompatible, ledgerDocKind } from './dianDocKind';
 import type { DianWithholding } from '../types';
 
@@ -120,6 +120,12 @@ export interface DianPairScore {
   daysDiff: number | null;
   explanation: string;
   viable: boolean;
+  /** Líneas contables comparadas (una, o todos los conceptos de la factura). */
+  ledgerIds: string[];
+  /** Suma en valor absoluto de esas líneas. */
+  ledgerAmount: number;
+  /** Se comparó contra el total de la factura o contra su base sin IVA. */
+  comparedTo: 'TOTAL' | 'BASE';
 }
 
 /**
@@ -149,6 +155,9 @@ const REJECTED: DianPairScore = {
   daysDiff: null,
   explanation: 'Descartado',
   viable: false,
+  ledgerIds: [],
+  ledgerAmount: 0,
+  comparedTo: 'TOTAL',
 };
 
 /**
@@ -168,10 +177,21 @@ export function digitTypo(a: number, b: number): string | null {
   return null;
 }
 
-/** Contexto opcional del par: las demás líneas del mismo comprobante contable. */
+/** Contexto opcional del par. */
 export interface DianPairContext {
+  /** Las demás líneas del mismo comprobante contable (retenciones, IVA). */
   voucher?: LedgerTx[];
+  /**
+   * Todas las líneas de la factura que se comparan juntas (incluida la línea
+   * principal). Una factura con varios conceptos llega al auxiliar como una
+   * línea por concepto con el mismo número de factura: la DIAN reporta un solo
+   * total, así que se compara contra la suma.
+   */
+  group?: LedgerTx[];
 }
+
+const round2 = (x: number) => Math.round(x * 100) / 100;
+const hasAccount = (l: LedgerTx) => String(l.accountCode ?? '').replace(/\D/g, '') !== '';
 
 function buildExplanation(reasons: DianMatchReason[]): string {
   const positives = reasons.filter((r) => r.points > 0).sort((a, b) => b.points - a.points);
@@ -193,11 +213,21 @@ export function scoreDianPair(doc: DianTx, ledger: LedgerTx, cfg: DianConfig, ct
   // siempre en valor absoluto — comparar con el signo crudo de `ledger.amount`
   // marcaría como "diferencia de valor" un cruce exacto cuyo lado contable
   // resultó negativo.
-  const ledgerAbs = Math.abs(ledger.amount);
+  const lines = ctx.group && ctx.group.length ? ctx.group : [ledger];
+  const multi = lines.length > 1;
+  const ledgerAbs = multi ? Math.abs(round2(lines.reduce((a, l) => a + l.amount, 0))) : Math.abs(ledger.amount);
   // Una nota crédito nunca se cruza contra una factura (ni al revés).
   if (!kindsCompatible(dianDocKind(doc), ledgerDocKind(ledger))) return REJECTED;
-  const grossDiff = Math.round((doc.amount - ledgerAbs) * 100) / 100;
-  const tolerance = Math.max(t.amountAbsolute, (doc.amount * t.amountPercent) / 100);
+  // Las cuentas de ingreso o de gasto (4, 5, 6, 7, 14, 15…) registran la base
+  // de la factura, sin IVA; la cuenta por pagar o por cobrar registra el total.
+  // Si el auxiliar sólo trae los conceptos, se compara contra la base.
+  const base = round2(doc.amount - (doc.tax || 0));
+  const conceptOnly = lines.every((l) => hasAccount(l) && !isSettlementLine(l));
+  const comparedTo: 'TOTAL' | 'BASE' =
+    conceptOnly && doc.tax > 0 && Math.abs(base - ledgerAbs) < Math.abs(doc.amount - ledgerAbs) ? 'BASE' : 'TOTAL';
+  const target = comparedTo === 'BASE' ? base : doc.amount;
+  const grossDiff = round2(target - ledgerAbs);
+  const tolerance = Math.max(t.amountAbsolute, (target * t.amountPercent) / 100);
   // Ventana ampliada: un documento puede diferir bastante en valor y seguir
   // siendo el mismo si el número de documento coincide exacto (ej. retención
   // en la fuente aplicada, nota crédito parcial).
@@ -257,7 +287,7 @@ export function scoreDianPair(doc: DianTx, ledger: LedgerTx, cfg: DianConfig, ct
   // retenciones. Si el documento coincide, la diferencia se explica con las
   // retenciones del comprobante o, en su defecto, por tarifa.
   const tax =
-    docMatched && grossDiff > 0.01
+    docMatched && grossDiff > 0.01 && comparedTo === 'TOTAL'
       ? explainTaxes(doc, ledger, ctx.voucher, grossDiff)
       : { withholdings: [] as DianWithholding[], netDiff: grossDiff, ledgerIva: ctx.voucher ? voucherTaxes(ctx.voucher).iva : null };
   // La DIAN reporta centavos (1.273.568,40) y la contabilidad suele ir en
@@ -272,26 +302,42 @@ export function scoreDianPair(doc: DianTx, ledger: LedgerTx, cfg: DianConfig, ct
     .map((x) => x.label + ' ' + x.amount.toLocaleString('es-CO') + (x.inferred ? ' (deducida)' : ''))
     .join(' + ');
 
+  // "Suma de 3 conceptos (1.000.000) = base de la factura sin IVA"
+  const money = (x: number) => x.toLocaleString('es-CO');
+  const what = multi ? 'Suma de ' + lines.length + ' conceptos (' + money(ledgerAbs) + ')' : 'Valor';
+  const against = comparedTo === 'BASE' ? 'base de la factura sin IVA (' + money(base) + ' + IVA ' + money(doc.tax) + ')' : 'total de la factura';
+  const exactLabel = multi || comparedTo === 'BASE' ? what + ' = ' + against : 'Valor exacto';
+
   max += w.amount;
   if (tax.withholdings.length && absDiff <= 0.01) {
-    add('VALOR_NETO_RETENCIONES', 'Total factura − retenciones = valor contabilizado (' + whLabel + ')', w.amount);
+    add(
+      'VALOR_NETO_RETENCIONES',
+      'Total factura − retenciones = ' + (multi ? 'suma de ' + lines.length + ' líneas contabilizadas' : 'valor contabilizado') + ' (' + whLabel + ')',
+      w.amount,
+    );
   } else if (absDiff <= 0.01) {
     add(
       'VALOR_EXACTO',
       centavos
-        ? (Math.abs(tax.netDiff) <= 1 ? 'Valor exacto (diferencia de centavos: ' : 'Valor exacto (diferencia por redondeo: ') +
-            Math.abs(tax.netDiff).toLocaleString('es-CO') + ')'
-        : 'Valor exacto',
+        ? exactLabel + (Math.abs(tax.netDiff) <= 1 ? ' (diferencia de centavos: ' : ' (diferencia por redondeo: ') +
+            money(Math.abs(tax.netDiff)) + ')'
+        : exactLabel,
       w.amount,
     );
   } else if (absDiff <= tolerance) {
     const closeness = tolerance > 0 ? 1 - absDiff / tolerance : 0;
-    add('VALOR_APROX', 'Valor aproximado (diferencia de ' + absDiff.toLocaleString('es-CO') + ')', w.amount * Math.max(0, closeness));
+    add(
+      'VALOR_APROX',
+      (multi || comparedTo === 'BASE' ? what + ' aproximado a ' + against : 'Valor aproximado') + ' (diferencia de ' + money(absDiff) + ')',
+      w.amount * Math.max(0, closeness),
+    );
   } else {
     reasons.push({
       code: 'VALOR_DIFERENTE',
       label:
-        'Diferencia de valor de ' + absDiff.toLocaleString('es-CO') + (tax.withholdings.length ? ' después de ' + whLabel : ''),
+        (multi ? what + ': d' : 'D') + 'iferencia de valor de ' + money(absDiff) +
+        (comparedTo === 'BASE' ? ' frente a la base sin IVA' : '') +
+        (tax.withholdings.length ? ' después de ' + whLabel : ''),
       points: 0,
     });
   }
@@ -299,12 +345,12 @@ export function scoreDianPair(doc: DianTx, ledger: LedgerTx, cfg: DianConfig, ct
   // Error de digitación: mismo número con un dígito cambiado (89.158 vs 80.158)
   // o dos dígitos vecinos invertidos (12.345 vs 12.435).
   if (absDiff > 1) {
-    const typo = digitTypo(doc.amount - tax.withholdings.reduce((a, x) => a + x.amount, 0), ledgerAbs);
+    const typo = digitTypo(target - tax.withholdings.reduce((a, x) => a + x.amount, 0), ledgerAbs);
     if (typo) {
       reasons.push({
         code: 'POSIBLE_DIGITACION',
         label:
-          'Posible error de digitación: ' + typo + ' (DIAN ' + Math.round(doc.amount).toLocaleString('es-CO') +
+          'Posible error de digitación: ' + typo + ' (DIAN ' + Math.round(target).toLocaleString('es-CO') +
           ' vs. contabilidad ' + Math.round(ledgerAbs).toLocaleString('es-CO') + ')',
         points: 0,
       });
@@ -361,6 +407,9 @@ export function scoreDianPair(doc: DianTx, ledger: LedgerTx, cfg: DianConfig, ct
     daysDiff,
     explanation: buildExplanation(reasons),
     viable: true,
+    ledgerIds: lines.map((l) => l.id),
+    ledgerAmount: ledgerAbs,
+    comparedTo,
   };
 }
 
@@ -474,7 +523,70 @@ export function reconcileDian(input: DianReconcileInput): DianReconciliationResu
   const pushMatch = (m: DianMatch) => {
     matches.push(m);
     takenDian.add(m.dianId);
-    takenLedger.add(m.ledgerId);
+    for (const id of m.ledgerIds ?? [m.ledgerId]) takenLedger.add(id);
+  };
+
+  /* --- Facturas con varios conceptos ----------------------------------- */
+  // Una factura con varios conceptos (intermediación, almacenaje, transporte…)
+  // llega al auxiliar como una línea por concepto, todas con el mismo número
+  // de factura, mientras la DIAN reporta un único total. Cruzar sólo una de
+  // esas líneas deja los demás conceptos por fuera y marca una diferencia de
+  // valor que no existe: se agrupan y se compara la suma.
+  const ledgerIdxById = new Map(ledger.map((l, i) => [l.id, i]));
+  const accOf = (l: LedgerTx) => String(l.accountCode ?? '').replace(/\D/g, '');
+
+  /** ¿La línea lleva exactamente el número de esta factura? (no "contiene") */
+  const exactDoc = (d: DianTx, l: LedgerTx): boolean => {
+    const keys = [d.documentKey, normalizeRef(d.number)].filter((k) => k && k.length >= 3);
+    if (!keys.length) return false;
+    const inv = normalizeRef(l.invoiceNumber);
+    // Si el auxiliar trae la columna de número de factura, ésa manda: el
+    // "documento" puede ser un comprobante interno con varias facturas.
+    if (inv) {
+      if (keys.includes(inv)) return true;
+    } else {
+      const docRef = normalizeRef(l.documentNumber);
+      if (docRef && keys.includes(docRef)) return true;
+    }
+    if (d.documentKey.length < 4 || !/\d/.test(d.documentKey)) return false;
+    const tokens = String(l.description ?? '').split(/[^A-Za-z0-9-]+/).map((x) => normalizeRef(x));
+    return tokens.includes(d.documentKey);
+  };
+
+  /** Líneas que pueden formar parte del registro de una factura. */
+  const usableFor = (d: DianTx, l: LedgerTx): boolean => {
+    if (ignoredLedger.has(l.id) || takenLedger.has(l.id)) return false;
+    if (rejected.has(pairKey(d.id, l.id))) return false;
+    if (isTaxLine(l)) return false;
+    if (isPaymentLine(l) && (dianDocKind(d) !== 'NOTA_CREDITO' || /^(PAGO|ABONO|CANCELA)/i.test(l.description.trim()))) return false;
+    if (d.nit && l.thirdPartyId && !nitEquals(d.nit, l.thirdPartyId)) return false;
+    return kindsCompatible(dianDocKind(d), ledgerDocKind(l));
+  };
+
+  /**
+   * Grupos de dos o más líneas con el número exacto de la factura, separados
+   * por papel: cuentas por pagar/cobrar por un lado y conceptos (ingreso,
+   * gasto, inventario…) por otro, por clase de cuenta.
+   */
+  const groupsFor = (d: DianTx, cands: LedgerTx[]): LedgerTx[][] => {
+    const parts = new Map<string, LedgerTx[]>();
+    for (const l of cands) {
+      if (!exactDoc(d, l)) continue;
+      const key = isSettlementLine(l) ? 'S' : 'C' + accOf(l).charAt(0);
+      const arr = parts.get(key);
+      if (arr) arr.push(l);
+      else parts.set(key, [l]);
+    }
+    return [...parts.values()].filter((g) => g.length > 1).map((g) => [...g].sort((a, b) => a.rowIndex - b.rowIndex));
+  };
+
+  /** Si la línea es un concepto de una factura con varios, el par con todos. */
+  const withGroup = (d: DianTx, l: LedgerTx, single: DianPairScore): DianPairScore => {
+    const cands = ledger.filter((x) => x.id === l.id || usableFor(d, x));
+    const g = groupsFor(d, cands).find((x) => x.some((y) => y.id === l.id));
+    if (!g) return single;
+    const gs = scoreDianPair(d, g[0], cfg, { voucher: voucherOf(g[0]), group: g });
+    return gs.viable && Math.abs(gs.amountDiff) + 0.01 < Math.abs(single.amountDiff) ? gs : single;
   };
 
   /* --- 1. Documentos no válidos ante la DIAN: no requieren soporte --- */
@@ -491,11 +603,14 @@ export function reconcileDian(input: DianReconcileInput): DianReconciliationResu
     if (takenDian.has(d.id) || takenLedger.has(l.id)) continue;
     if (ignoredDian.has(d.id) || ignoredLedger.has(l.id)) continue;
 
-    const s = scoreDianPair(d, l, cfg, ctxOf(l));
+    const s = withGroup(d, l, scoreDianPair(d, l, cfg, ctxOf(l)));
     pushMatch({
       id: 'MD' + (matches.length + 1),
       dianId: d.id,
       ledgerId: l.id,
+      ledgerIds: s.ledgerIds.length ? s.ledgerIds : [l.id],
+      ledgerAmount: s.ledgerAmount,
+      comparedTo: s.comparedTo,
       score: 100,
       status: 'CONCILIADO',
       reasons: [{ code: 'MANUAL', label: 'Vinculado manualmente por el usuario', points: 100 }, ...s.reasons],
@@ -518,11 +633,14 @@ export function reconcileDian(input: DianReconcileInput): DianReconciliationResu
     if (takenDian.has(dianId) || takenLedger.has(ledgerId)) continue;
     if (ignoredDian.has(dianId) || ignoredLedger.has(ledgerId)) continue;
 
-    const s = scoreDianPair(d, l, cfg, ctxOf(l));
+    const s = withGroup(d, l, scoreDianPair(d, l, cfg, ctxOf(l)));
     pushMatch({
       id: 'MD' + (matches.length + 1),
       dianId,
       ledgerId,
+      ledgerIds: s.ledgerIds.length ? s.ledgerIds : [ledgerId],
+      ledgerAmount: s.ledgerAmount,
+      comparedTo: s.comparedTo,
       score: 100,
       status: 'CONCILIADO',
       reasons: [{ code: 'ACEPTADO', label: 'Coincidencia aceptada por el usuario', points: 100 }, ...s.reasons],
@@ -573,6 +691,8 @@ export function reconcileDian(input: DianReconcileInput): DianReconciliationResu
     dianIdx: number;
     ledgerIdx: number;
     s: DianPairScore;
+    /** Índices de todas las líneas del par (factura con varios conceptos). */
+    group?: number[];
   }
   const pairs: Pair[] = [];
 
@@ -605,6 +725,19 @@ export function reconcileDian(input: DianReconcileInput): DianReconciliationResu
       scored.push({ dianIdx, ledgerIdx, s });
     }
 
+    // Conceptos de la misma factura: el par con la suma de todos compite con
+    // los pares de una sola línea, y gana si su diferencia es menor que la de
+    // cualquier línea que lleve el número de la factura (si la cuenta por
+    // cobrar/pagar ya cuadra sola, se queda ella como línea principal).
+    const isDocMatch = (x: DianPairScore) => x.reasons.some((r) => r.points > 0 && r.code.startsWith('DOCUMENTO'));
+    const bestDocDiff = Math.min(Infinity, ...scored.filter((p) => isDocMatch(p.s)).map((p) => Math.abs(p.s.amountDiff)));
+    for (const g of groupsFor(d, scored.map((p) => ledger[p.ledgerIdx]))) {
+      const gs = scoreDianPair(d, g[0], cfg, { voucher: voucherOf(g[0]), group: g });
+      if (!gs.viable || gs.score <= 0) continue;
+      if (Math.abs(gs.amountDiff) + 0.01 >= bestDocDiff) continue;
+      scored.push({ dianIdx, ledgerIdx: ledgerIdxById.get(g[0].id)!, s: gs, group: g.map((l) => ledgerIdxById.get(l.id)!) });
+    }
+
     scored.sort((x, y) => y.s.score - x.s.score);
     pairs.push(...scored.slice(0, cfg.maxCandidates));
   });
@@ -615,6 +748,10 @@ export function reconcileDian(input: DianReconcileInput): DianReconciliationResu
     if (b.s.score !== a.s.score) return b.s.score - a.s.score;
     const ad = Math.abs(a.s.amountDiff) - Math.abs(b.s.amountDiff);
     if (ad !== 0) return ad;
+    // Empate: la cuenta por pagar/cobrar contra el total de la factura manda
+    // sobre los conceptos contra la base (así salen sus retenciones).
+    const base = (a.s.comparedTo === 'BASE' ? 1 : 0) - (b.s.comparedTo === 'BASE' ? 1 : 0);
+    if (base !== 0) return base;
     return Math.abs(a.s.daysDiff ?? 999) - Math.abs(b.s.daysDiff ?? 999);
   });
 
@@ -635,6 +772,7 @@ export function reconcileDian(input: DianReconcileInput): DianReconciliationResu
     const d = dian[p.dianIdx];
     const l = ledger[p.ledgerIdx];
     if (takenDian.has(d.id) || takenLedger.has(l.id)) continue;
+    if (p.group?.some((i) => takenLedger.has(ledger[i].id))) continue;
     if (p.s.score < cfg.thresholds.revision) continue;
 
     const candidates = topScoreByDian.get(d.id) ?? [];
@@ -653,6 +791,9 @@ export function reconcileDian(input: DianReconcileInput): DianReconciliationResu
       id: 'MD' + (matches.length + 1),
       dianId: d.id,
       ledgerId: l.id,
+      ledgerIds: p.s.ledgerIds.length ? p.s.ledgerIds : [l.id],
+      ledgerAmount: p.s.ledgerAmount,
+      comparedTo: p.s.comparedTo,
       score: p.s.score,
       status,
       reasons: ambiguous
@@ -676,7 +817,7 @@ export function reconcileDian(input: DianReconcileInput): DianReconciliationResu
   const byLedger = new Map<string, DianMatch>();
   for (const m of matches) {
     byDian.set(m.dianId, m);
-    byLedger.set(m.ledgerId, m);
+    for (const id of m.ledgerIds ?? [m.ledgerId]) byLedger.set(id, m);
   }
 
   const dupLedger = duplicateIds(ledger, (l) => l.thirdPartyId + normalizeRef(l.documentNumber));

@@ -748,6 +748,12 @@ function DianDocDetail({
   const status = result.dianStatus.get(doc.id) ?? 'NO_CONCILIADO';
   const match = result.byDian.get(doc.id);
   const matchedLedger = match ? ledger.find((l) => l.id === match.ledgerId) : null;
+  // Factura con varios conceptos: todas las líneas que se cruzaron juntas.
+  const matchedLines = useMemo(() => {
+    if (!match) return [];
+    const ids = new Set(match.ledgerIds ?? [match.ledgerId]);
+    return ledger.filter((l) => ids.has(l.id));
+  }, [match, ledger]);
 
   const manualCandidates = useMemo(() => {
     const q = manualQuery.trim().toLowerCase();
@@ -797,10 +803,38 @@ function DianDocDetail({
                 <tr><td>Tercero</td><td>{matchedLedger.thirdPartyName || '—'}</td></tr>
                 <tr><td>NIT</td><td>{formatNit(matchedLedger.thirdPartyId)}</td></tr>
                 <tr><td>Descripción</td><td>{matchedLedger.description || '—'}</td></tr>
-                <tr><td>Valor</td><td>{formatMoney(Math.abs(matchedLedger.amount))}</td></tr>
+                <tr>
+                  <td>{matchedLines.length > 1 ? 'Valor (suma de ' + matchedLines.length + ' conceptos)' : 'Valor'}</td>
+                  <td>{formatMoney(match?.ledgerAmount ?? Math.abs(matchedLedger.amount))}</td>
+                </tr>
+                {match?.comparedTo === 'BASE' && (
+                  <tr><td>Comparado contra</td><td>Base sin IVA de la factura ({formatMoney(doc.amount - doc.tax)})</td></tr>
+                )}
               </tbody>
             </table>
           ) : null}
+          {matchedLines.length > 1 && (
+            <>
+              <h4 className="mb-8 mt-16">Conceptos de la factura</h4>
+              <table className="mini-table">
+                <tbody>
+                  {matchedLines.map((l) => (
+                    <tr key={l.id}>
+                      <td>
+                        {l.description || l.accountName || '—'}
+                        <div className="cell-sub">Cuenta {l.accountCode}{l.accountName ? ' — ' + l.accountName : ''}</div>
+                      </td>
+                      <td className="tnum">{formatMoney(Math.abs(l.amount))}</td>
+                    </tr>
+                  ))}
+                  <tr>
+                    <td><strong>Total contabilizado</strong></td>
+                    <td className="tnum"><strong>{formatMoney(match?.ledgerAmount ?? 0)}</strong></td>
+                  </tr>
+                </tbody>
+              </table>
+            </>
+          )}
           {matchedLedger && match && (match.withholdings?.length || (match.ledgerIva !== undefined && match.ledgerIva !== null)) ? (
             <>
               <h4 className="mb-8 mt-16">Impuestos de la factura</h4>
@@ -824,9 +858,9 @@ function DianDocDetail({
                   )}
                   {!!match.withholdings?.length && (
                     <tr>
-                      <td>Valor contabilizado ({matchedLedger.accountCode})</td>
+                      <td>Valor contabilizado ({matchedLines.length > 1 ? matchedLines.length + ' líneas' : matchedLedger.accountCode})</td>
                       <td className="tnum">
-                        {formatMoney(Math.abs(matchedLedger.amount))} {Math.abs(match.amountDiff) <= 0.01 ? '✓' : '· dif. ' + formatMoney(match.amountDiff)}
+                        {formatMoney(match.ledgerAmount ?? Math.abs(matchedLedger.amount))} {Math.abs(match.amountDiff) <= 0.01 ? '✓' : '· dif. ' + formatMoney(match.amountDiff)}
                       </td>
                     </tr>
                   )}
