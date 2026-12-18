@@ -8,7 +8,7 @@ import { detectMapping } from '../src/core/parsing/columnMap';
 import { buildDianDataset, buildLedgerDataset } from '../src/core/parsing/buildDataset';
 import { reconcileDian, DEFAULT_DIAN_CONFIG } from '../src/core/reconciliation/dianEngine';
 import { buildDianCrossRows } from '../src/core/export/dianExcel';
-import type { RawSheet } from '../src/core/types';
+import { EMPTY_DIAN_OVERRIDES, type RawSheet } from '../src/core/types';
 
 const sheet = (headers: string[], rows: unknown[][]): RawSheet => ({
   fileName: 'x.xlsx', sheetName: 'h', sheetNames: ['h'], headerRowIndex: 0, headers, rows, totalRows: rows.length,
@@ -160,7 +160,7 @@ describe('factura con varios conceptos en el auxiliar', () => {
       dian: dian.rows,
       ledger: ledger.rows,
       config: DEFAULT_DIAN_CONFIG,
-      overrides: { accepted: [], rejected: [], ignoredDian: [], ignoredLedger: [], manualLinks: [{ dianId: dian.rows[0].id, ledgerId: ledger.rows[1].id }] },
+      overrides: { ...EMPTY_DIAN_OVERRIDES, manualLinks: [{ dianId: dian.rows[0].id, ledgerId: ledger.rows[1].id }] },
     });
     const m = result.byDian.get(dian.rows[0].id)!;
     expect(m.origin).toBe('manual');
