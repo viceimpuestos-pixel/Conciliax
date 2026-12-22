@@ -535,7 +535,7 @@ function DianResultsView() {
         <Kpi label="Facturas DIAN sin registrar" value={formatNumber(kpis.dianSinLedger)} tone={kpis.dianSinLedger ? 'red' : 'green'} foot={formatMoney(kpis.valorDianSinLedger)} />
         <Kpi label="Registros sin soporte DIAN" value={formatNumber(kpis.ledgerSinDian)} tone={kpis.ledgerSinDian ? 'amber' : 'green'} foot={formatMoney(kpis.valorLedgerSinDian)} />
         <Kpi label="Diferencias de valor" value={formatNumber(kpis.difValor)} tone={kpis.difValor ? 'red' : 'green'} foot="Mismo documento, valor distinto" />
-        <Kpi label="No válidos ante la DIAN" value={formatNumber(kpis.noValidos)} foot="Rechazados / anulados" />
+        <Kpi label="No requieren registro" value={formatNumber(kpis.noValidos)} foot="Rechazados, anulados o anulados con nota crédito" />
         <Kpi label="% conciliado" value={kpis.porcentaje.toFixed(1) + '%'} tone={kpis.porcentaje >= 90 ? 'green' : kpis.porcentaje >= 70 ? 'amber' : 'red'} foot="Sobre documentos válidos" />
       </div>
 
@@ -671,7 +671,7 @@ function computeDianKpis(dian: DianTx[], ledger: LedgerTx[], result: DianReconci
       valorDianSinLedger += d.amount;
     } else if (status === 'DIF_VALOR') {
       difValor++;
-    } else if (status === 'NO_VALIDO') {
+    } else if (status === 'NO_VALIDO' || status === 'ANULADO_NC') {
       noValidos++;
     }
   }
@@ -928,6 +928,16 @@ function DianDocDetail({
       </div>
 
       <div className="row mt-16" style={{ gap: 8, justifyContent: 'flex-end' }}>
+        {status === 'ANULADO_NC' && (
+          <span className="badge neutral">
+            No requiere soporte contable: {dianDocKind(doc) === 'NOTA_CREDITO' ? 'anula la factura ' : 'anulada por la nota crédito '}
+            {(() => {
+              const p = useStore.getState().dianDataset?.rows.find((x) => x.id === result.creditNoteOf?.get(doc.id));
+              return p ? (p.prefix ? p.prefix + ' ' : '') + p.number : '';
+            })()}{' '}
+            del mismo valor, y ninguna de las dos está en la contabilidad.
+          </span>
+        )}
         {status === 'NO_VALIDO' && (
           <span className="badge neutral">No requiere soporte contable: documento {doc.statusRaw?.toLowerCase() || 'no válido'}.</span>
         )}

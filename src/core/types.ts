@@ -357,6 +357,7 @@ export type DianMatchStatus =
   | 'DIF_FECHA'
   | 'NO_CONCILIADO'
   | 'NO_VALIDO'
+  | 'ANULADO_NC'
   | 'FUERA_DE_ALCANCE'
   | 'IGNORADO';
 
@@ -368,6 +369,7 @@ export const DIAN_STATUS_LABEL: Record<DianMatchStatus, string> = {
   DIF_FECHA: 'Diferencia de fecha',
   NO_CONCILIADO: 'No conciliado',
   NO_VALIDO: 'No válido ante la DIAN',
+  ANULADO_NC: 'Anulada con nota crédito',
   FUERA_DE_ALCANCE: 'Fuera de alcance (tercero sin documentos DIAN)',
   IGNORADO: 'Ignorado',
 };
@@ -445,6 +447,11 @@ export interface DianReconciliationResult {
   ledgerDocLink?: Map<string, string>;
   /** Líneas sin cruce propio cubiertas por otra línea del mismo comprobante. ledgerId → dianId. */
   ledgerCoverage?: Map<string, string>;
+  /**
+   * Nota crédito de la DIAN y la factura del mismo tercero y valor que anula
+   * (en los dos sentidos: ncId → facturaId y facturaId → ncId).
+   */
+  creditNoteOf?: Map<string, string>;
   unmatchedDian: string[];
   unmatchedLedger: string[];
   ignoredDian: Set<string>;
