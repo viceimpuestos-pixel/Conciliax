@@ -547,6 +547,16 @@ export function reconcileDian(input: DianReconcileInput): DianReconciliationResu
     } else {
       const docRef = normalizeRef(l.documentNumber);
       if (docRef && keys.includes(docRef)) return true;
+      // Comprobante de venta "tipo-número-prefijo" (FV-61488-CGF) de la
+      // factura CGF 61488: las líneas de ingreso no traen número de factura,
+      // sólo el comprobante. Cuenta si trae el número y el prefijo como
+      // partes separadas (61488 no casa con 614880 ni con otro prefijo).
+      const prefix = normalizeRef(d.prefix);
+      const num = normalizeRef(d.number);
+      if (prefix && num && num.length >= 3) {
+        const parts = String(l.documentNumber ?? '').split(/[^A-Za-z0-9]+/).map((x) => normalizeRef(x));
+        if (parts.includes(num) && parts.includes(prefix)) return true;
+      }
     }
     if (d.documentKey.length < 4 || !/\d/.test(d.documentKey)) return false;
     const tokens = String(l.description ?? '').split(/[^A-Za-z0-9-]+/).map((x) => normalizeRef(x));

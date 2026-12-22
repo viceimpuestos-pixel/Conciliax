@@ -167,4 +167,29 @@ describe('factura con varios conceptos en el auxiliar', () => {
     expect(m.ledgerIds).toHaveLength(2);
     expect(m.amountDiff).toBe(0);
   });
+  it('comprobante de venta FV-61488-CGF: los ingresos sin número de factura se agrupan con la factura CGF 61488', () => {
+    // Así llegan las ventas en el auxiliar real: el número de factura sólo va
+    // en la cuenta por cobrar; los ingresos llevan el comprobante tipo-número-prefijo.
+    const H = ['FECHA', 'CUENTA', 'NIT TERCERO', 'NOMBRE TERCERO', 'DOCUMENTO', 'NUMERO FACTURA', 'DESCRIPCION', 'DEBITO', 'CREDITO'];
+    const r = run(
+      [
+        ['Factura electrónica', '900111222', 'CLIENTE UNO SAS', 'CGF', '61488', '05/10/2026', 595000, 95000],
+        ['Factura electrónica', '900111222', 'CLIENTE UNO SAS', 'CGF', '614880', '05/10/2026', 238000, 38000],
+      ],
+      [
+        ['05/10/2026', '41709510', '900111222', 'CLIENTE UNO SAS', 'FV-61488-CGF', '', 'COMISION IMPORTACION', 0, 400000],
+        ['05/10/2026', '41709510', '900111222', 'CLIENTE UNO SAS', 'FV-61488-CGF', '', 'GASTOS OPERACIONALES', 0, 60000],
+        ['05/10/2026', '41709510', '900111222', 'CLIENTE UNO SAS', 'FV-61488-CGF', '', 'ELABORACION DECLARACION', 0, 40000],
+        ['05/10/2026', '41709510', '900111222', 'CLIENTE UNO SAS', 'FV-614880-CGF', '', 'COMISION IMPORTACION', 0, 150000],
+        ['05/10/2026', '41709510', '900111222', 'CLIENTE UNO SAS', 'FV-614880-CGF', '', 'GASTOS OPERACIONALES', 0, 50000],
+      ],
+      H,
+    );
+    expect(r.status('61488')).toBe('CONCILIADO');
+    expect(r.match('61488')!.ledgerIds).toHaveLength(3);
+    expect(r.match('61488')!.ledgerAmount).toBe(500000);
+    expect(r.match('61488')!.comparedTo).toBe('BASE');
+    expect(r.status('614880')).toBe('CONCILIADO');
+    expect(r.match('614880')!.ledgerAmount).toBe(200000);
+  });
 });
