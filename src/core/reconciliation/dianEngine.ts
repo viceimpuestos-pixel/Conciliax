@@ -31,7 +31,7 @@ import { EMPTY_DIAN_OVERRIDES } from '../types';
 import { duplicateIds } from './engine';
 import { daysBetween } from '../normalize/dates';
 import { calcDV, nitEquals } from '../normalize/nit';
-import { nameSimilarity, normalizeRef, refMatches } from '../normalize/text';
+import { nameSimilarity, normalizeRef, normalizeText, refMatches } from '../normalize/text';
 import { explainTaxes, isPaymentLine, isSettlementLine, isTaxLine, voucherTaxes } from './dianTaxes';
 import { dianDocKind, kindsCompatible, ledgerDocKind } from './dianDocKind';
 import type { DianWithholding } from '../types';
@@ -199,6 +199,31 @@ export interface DianPairContext {
 const round2 = (x: number) => Math.round(x * 100) / 100;
 const hasAccount = (l: LedgerTx) => String(l.accountCode ?? '').replace(/\D/g, '') !== '';
 
+const alnum = (x: unknown) => String(x ?? '').toUpperCase().replace(/[^A-Z0-9]/g, '');
+/**
+ * El auxiliar a veces corta el número de factura y deja sólo el prefijo
+ * ("10FT-" para la factura 10FT 142337124 de Makro).
+ */
+export function truncatedToPrefix(doc: DianTx, l: LedgerTx): boolean {
+  const p = alnum(doc.prefix);
+  return p.length >= 2 && alnum(l.invoiceNumber) === p && alnum(doc.number) !== p;
+}
+
+/**
+ * "SE APLICA NOTA CREDITO No. 2- 2438" para la nota NC22438: el número viene
+ * partido con espacios o guiones. Sólo se acepta en líneas que dicen "nota
+ * crédito" y con al menos 4 dígitos.
+ */
+function ncNumberInDescription(doc: DianTx, l: LedgerTx): boolean {
+  if (dianDocKind(doc) !== 'NOTA_CREDITO') return false;
+  const desc = normalizeText(l.description);
+  if (!/NOTA\s*CREDITO|\bN\.?\s?C\b/.test(desc)) return false;
+  const num = String(doc.number ?? '').replace(/\D/g, '').replace(/^0+/, '');
+  if (num.length < 4) return false;
+  // Sólo se juntan los dígitos separados por espacio o guion (no por letras).
+  return (desc.match(/\d[\d\s.-]*\d|\d/g) ?? []).some((x) => x.replace(/\D/g, '').includes(num));
+}
+
 /** ¿La línea contable lleva el número de la factura (prefijo + número, o el número en el campo de factura)? */
 function refersTo(inv: DianTx, l: LedgerTx): boolean {
   const key = inv.documentKey;
@@ -285,6 +310,14 @@ export function scoreDianPair(doc: DianTx, ledger: LedgerTx, cfg: DianConfig, ct
     add('DOCUMENTO_DESC', 'Número de factura completo en la descripción contable (' + (doc.prefix ? doc.prefix + ' ' : '') + doc.number + ')', w.document);
   } else if (numberOnly.length >= 3 && refMatches(numberOnly, ledger.description)) {
     add('DOCUMENTO_DESC', 'Número de documento hallado en la descripción contable', w.document * 0.6);
+  } else if (ncNumberInDescription(doc, ledger)) {
+    add('DOCUMENTO_DESC', 'Número de la nota crédito en la descripción contable (' + ledger.description.trim() + ')', w.document * 0.85);
+  } else if (truncatedToPrefix(doc, ledger)) {
+    add(
+      'DOCUMENTO_PREFIJO',
+      'El auxiliar trae el número de factura cortado: sólo el prefijo (' + doc.prefix + ')',
+      w.document * 0.5,
+    );
   } else if (ctx.annuls && refersTo(ctx.annuls, ledger)) {
     const inv = ctx.annuls;
     add(
@@ -362,6 +395,9 @@ export function scoreDianPair(doc: DianTx, ledger: LedgerTx, cfg: DianConfig, ct
       label:
         (multi ? what + ': d' : 'D') + 'iferencia de valor de ' + money(absDiff) +
         (comparedTo === 'BASE' ? ' frente a la base sin IVA' : '') +
+        (comparedTo === 'BASE' && ledgerAbs > base && ledgerAbs < doc.amount
+          ? ' (la suma queda entre la base y el total: puede que ' + money(round2(ledgerAbs - base)) + ' del IVA de ' + money(doc.tax) + ' se haya llevado al gasto)'
+          : '') +
         (tax.withholdings.length ? ' después de ' + whLabel : ''),
       points: 0,
     });
@@ -624,8 +660,37 @@ export function reconcileDian(input: DianReconcileInput): DianReconciliationResu
       if (arr) arr.push(l);
       else parts.set(key, [l]);
     }
-    return [...parts.values()].filter((g) => g.length > 1).map((g) => [...g].sort((a, b) => a.rowIndex - b.rowIndex));
+    // Comprobante sin número de factura (o con el número cortado): las
+    // líneas de concepto del mismo comprobante y tercero son la factura. Ej.
+    // NC-50471-0 con silla 460.000 + celulares 1.120.000 + aire 2.350.000 =
+    // factura ECGC 14985 por 3.930.000. Sin número que lo confirme, el grupo
+    // sólo se usa si su suma cuadra con el valor de la factura (o si trae el
+    // prefijo de la factura).
+    for (const l of cands) {
+      if (exactDoc(d, l) || isSettlementLine(l) || isTaxLine(l) || isPaymentLine(l)) continue;
+      if (normalizeRef(l.invoiceNumber) && !truncatedToPrefix(d, l)) continue;
+      if (d.nit && (!l.thirdPartyId || !nitEquals(d.nit, l.thirdPartyId))) continue;
+      const vk = voucherKey(l);
+      if (!vk) continue;
+      const key = 'V' + vk;
+      const arr = parts.get(key);
+      if (arr) arr.push(l);
+      else parts.set(key, [l]);
+    }
+    return [...parts.entries()]
+      .filter(([, g]) => g.length > 1)
+      .map(([k, g]) => {
+        const sorted = [...g].sort((a, b) => a.rowIndex - b.rowIndex);
+        if (k.startsWith('V')) voucherGroups.add(sorted);
+        return sorted;
+      });
   };
+  const voucherGroups = new WeakSet<LedgerTx[]>();
+  /** ¿El grupo por comprobante (sin número de factura) es aceptable para esta factura? */
+  const voucherGroupOk = (d: DianTx, g: LedgerTx[], gs: DianPairScore): boolean =>
+    !voucherGroups.has(g) ||
+    g.some((l) => truncatedToPrefix(d, l)) ||
+    gs.reasons.some((r) => r.points > 0 && (r.code === 'VALOR_EXACTO' || r.code === 'VALOR_APROX' || r.code === 'VALOR_NETO_RETENCIONES'));
 
   /** Si la línea es un concepto de una factura con varios, el par con todos. */
   const withGroup = (d: DianTx, l: LedgerTx, single: DianPairScore): DianPairScore => {
@@ -633,7 +698,7 @@ export function reconcileDian(input: DianReconcileInput): DianReconciliationResu
     const g = groupsFor(d, cands).find((x) => x.some((y) => y.id === l.id));
     if (!g) return single;
     const gs = scoreDianPair(d, g[0], cfg, { voucher: voucherOf(g[0]), group: g });
-    return gs.viable && Math.abs(gs.amountDiff) + 0.01 < Math.abs(single.amountDiff) ? gs : single;
+    return gs.viable && voucherGroupOk(d, g, gs) && Math.abs(gs.amountDiff) + 0.01 < Math.abs(single.amountDiff) ? gs : single;
   };
 
   /* --- 1. Documentos no válidos ante la DIAN: no requieren soporte --- */
@@ -811,9 +876,10 @@ export function reconcileDian(input: DianReconcileInput): DianReconciliationResu
     // cobrar/pagar ya cuadra sola, se queda ella como línea principal).
     const isDocMatch = (x: DianPairScore) => x.reasons.some((r) => r.points > 0 && r.code.startsWith('DOCUMENTO'));
     const bestDocDiff = Math.min(Infinity, ...scored.filter((p) => isDocMatch(p.s)).map((p) => Math.abs(p.s.amountDiff)));
-    for (const g of groupsFor(d, scored.map((p) => ledger[p.ledgerIdx]))) {
+    const groupCands = [...candidateIdx].map((i) => ledger[i]).filter((l) => usableFor(d, l));
+    for (const g of groupsFor(d, groupCands)) {
       const gs = scoreDianPair(d, g[0], cfg, { voucher: voucherOf(g[0]), group: g });
-      if (!gs.viable || gs.score <= 0) continue;
+      if (!gs.viable || gs.score <= 0 || !voucherGroupOk(d, g, gs)) continue;
       if (Math.abs(gs.amountDiff) + 0.01 >= bestDocDiff) continue;
       scored.push({ dianIdx, ledgerIdx: ledgerIdxById.get(g[0].id)!, s: gs, group: g.map((l) => ledgerIdxById.get(l.id)!) });
     }

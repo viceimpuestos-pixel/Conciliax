@@ -94,4 +94,11 @@ describe('notas crédito que anulan una factura', () => {
     );
     expect(r.status('142335737')).toBe('CONCILIADO');
   });
+  it('nota crédito con el número partido en la descripción ("No. 2- 2438")', () => {
+    const r = run(
+      [['Nota de crédito electrónica', '901085534', 'PUERTO UNO SAS', '', 'NC22438', '18/12/2026', 647900, 0]],
+      [['19/12/2026', '61453518', '901085534', 'PUERTO UNO SAS', 'NC-50506-0', '', 'SE APLICA NOTA CREDITO No. 2- 2438', 0, 647900]],
+    );
+    expect(r.status('NC22438')).toBe('CONCILIADO');
+  });
 });

@@ -192,4 +192,54 @@ describe('factura con varios conceptos en el auxiliar', () => {
     expect(r.status('614880')).toBe('CONCILIADO');
     expect(r.match('614880')!.ledgerAmount).toBe(200000);
   });
+  it('comprobante sin número de factura: agrupa sus líneas si la suma cuadra con la factura', () => {
+    const H = ['FECHA', 'CUENTA', 'NIT TERCERO', 'NOMBRE TERCERO', 'DOCUMENTO', 'NUMERO FACTURA', 'DESCRIPCION', 'DEBITO', 'CREDITO'];
+    const r = run(
+      [['Factura electrónica', '806015647', 'TECNOLOGIA UNO SAS', 'ECGC', '14985', '12/12/2026', 3930000, 448655.46]],
+      [
+        ['14/12/2026', '15241001', '806015647', 'TECNOLOGIA UNO SAS', 'NC-50471-0', '', 'SILLA DE OFICINA', 460000, 0],
+        ['14/12/2026', '15241003', '806015647', 'TECNOLOGIA UNO SAS', 'NC-50471-0', '', 'COMPRA DE DOS CELULARES', 1120000, 0],
+        ['14/12/2026', '15442003', '806015647', 'TECNOLOGIA UNO SAS', 'NC-50471-0', '', 'AIRE ACONDICIONADO', 2350000, 0],
+        ['14/12/2026', '15241003', '806015647', 'TECNOLOGIA UNO SAS', 'NC-50480-0', '', 'OTRA COMPRA', 99000, 0],
+      ],
+      H,
+    );
+    const m = r.match('14985')!;
+    expect(m.ledgerIds).toHaveLength(3);
+    expect(m.ledgerAmount).toBe(3930000);
+    expect(m.amountDiff).toBe(0);
+    // Sin número de factura que lo confirme, queda para revisión, no como diferencia.
+    expect(['CONCILIADO', 'PROBABLE', 'REVISION']).toContain(r.status('14985'));
+  });
+
+  it('comprobante cuya suma no cuadra y no trae número: no se agrupa', () => {
+    const H = ['FECHA', 'CUENTA', 'NIT TERCERO', 'NOMBRE TERCERO', 'DOCUMENTO', 'NUMERO FACTURA', 'DESCRIPCION', 'DEBITO', 'CREDITO'];
+    const r = run(
+      [['Factura electrónica', '806015647', 'TECNOLOGIA UNO SAS', 'ECGC', '14986', '12/12/2026', 5000000, 0]],
+      [
+        ['14/12/2026', '15241001', '806015647', 'TECNOLOGIA UNO SAS', 'NC-50471-0', '', 'SILLA', 460000, 0],
+        ['14/12/2026', '15241003', '806015647', 'TECNOLOGIA UNO SAS', 'NC-50471-0', '', 'CELULARES', 1120000, 0],
+      ],
+      H,
+    );
+    expect((r.match('14986')?.ledgerIds ?? []).length).toBeLessThan(2);
+  });
+
+  it('número de factura cortado al prefijo ("10FT-"): agrupa el comprobante y explica la diferencia', () => {
+    const H = ['FECHA', 'CUENTA', 'NIT TERCERO', 'NOMBRE TERCERO', 'DOCUMENTO', 'NUMERO FACTURA', 'DESCRIPCION', 'DEBITO', 'CREDITO'];
+    const r = run(
+      [['Factura electrónica', '900059238', 'SUPERMERCADO SAS', '10FT', '142337124', '04/12/2026', 2832724, 313201.77]],
+      [
+        ['09/12/2026', '51952501', '900059238', 'SUPERMERCADO SAS', 'FC-354596-0', '10FT-', 'ELEMENTOS DE ASEO', 1405662, 0],
+        ['09/12/2026', '51952502', '900059238', 'SUPERMERCADO SAS', 'FC-354596-0', '10FT-', 'ELEMENTOS DE CAFETERIA', 1159986, 0],
+      ],
+      H,
+    );
+    const m = r.match('142337124')!;
+    expect(m.ledgerIds).toHaveLength(2);
+    expect(m.ledgerAmount).toBe(2565648);
+    expect(r.status('142337124')).toBe('DIF_VALOR');
+    expect(m.reasons.some((x) => x.code === 'DOCUMENTO_PREFIJO')).toBe(true);
+    expect(m.reasons.map((x) => x.label).join(' ')).toContain('se haya llevado al gasto');
+  });
 });
