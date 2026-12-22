@@ -755,12 +755,16 @@ function DianDocDetail({
     return ledger.filter((l) => ids.has(l.id));
   }, [match, ledger]);
 
+  // Sin búsqueda se sugieren los registros del mismo proveedor que siguen sin
+  // soporte; con búsqueda, cualquier registro que coincida.
+  const nitBase = (n: string) => String(n ?? '').replace(/\D/g, '').slice(0, 9);
   const manualCandidates = useMemo(() => {
     const q = manualQuery.trim().toLowerCase();
-    if (!q) return [];
+    const docNit = nitBase(doc.nit);
     return ledger
       .filter((l) => {
         if (result.ledgerStatus.get(l.id) === 'CONCILIADO') return false; // ya tiene soporte
+        if (!q) return !!docNit && nitBase(l.thirdPartyId) === docNit && result.ledgerStatus.get(l.id) !== 'FUERA_DE_ALCANCE';
         return (
           l.documentNumber.toLowerCase().includes(q) ||
           l.invoiceNumber.toLowerCase().includes(q) ||
@@ -769,8 +773,19 @@ function DianDocDetail({
           l.description.toLowerCase().includes(q)
         );
       })
-      .slice(0, 8);
-  }, [manualQuery, ledger, result]);
+      .slice(0, q ? 12 : 20);
+  }, [manualQuery, ledger, result, doc.nit]);
+  // Registros marcados para vincular juntos (los conceptos de una misma factura).
+  const [picked, setPicked] = useState<string[]>([]);
+  const pickedLines = ledger.filter((l) => picked.includes(l.id));
+  const pickedSum = pickedLines.reduce((a, l) => a + Math.abs(l.amount), 0);
+  const togglePick = (id: string) => setPicked((p) => (p.includes(id) ? p.filter((x) => x !== id) : [...p, id]));
+  // Marcar un registro marca también los demás del mismo comprobante y tercero.
+  const pickWithVoucher = (l: LedgerTx) => {
+    if (picked.includes(l.id)) return togglePick(l.id);
+    const same = manualCandidates.filter((x) => x.documentNumber && x.documentNumber === l.documentNumber && nitBase(x.thirdPartyId) === nitBase(l.thirdPartyId));
+    setPicked((p) => [...new Set([...p, l.id, ...same.map((x) => x.id)])]);
+  };
 
   return (
     <Modal open onClose={onClose} title="Detalle del documento DIAN" subtitle={<DianStatusBadge status={status} />} size="wide">
@@ -880,7 +895,10 @@ function DianDocDetail({
             <>
               <EmptyState icon={<IconAlert size={20} />} title="Sin registro contable" description="No se encontró un movimiento en el auxiliar para este documento." />
               <div className="mt-12">
-                <Field label="Vincular manualmente" hint="Busque por tercero, NIT, número de documento o de factura.">
+                <Field
+                  label="Vincular manualmente"
+                  hint="Marque todos los registros de la factura (al marcar uno se marcan los demás del mismo comprobante). Sin búsqueda se muestran los del mismo proveedor."
+                >
                   <input
                     type="text"
                     placeholder="Ej. número de factura o nombre del proveedor…"
@@ -892,31 +910,47 @@ function DianDocDetail({
                   <table className="mini-table mt-8">
                     <tbody>
                       {manualCandidates.map((l) => (
-                        <tr key={l.id}>
+                        <tr key={l.id} style={{ cursor: 'pointer' }} onClick={() => pickWithVoucher(l)}>
+                          <td style={{ width: 28 }}>
+                            <input type="checkbox" checked={picked.includes(l.id)} readOnly aria-label="Marcar registro" />
+                          </td>
                           <td>
-                            <div className="cell-main">{l.documentNumber || l.invoiceNumber || '—'}</div>
+                            <div className="cell-main">
+                              {l.documentNumber || l.invoiceNumber || '—'}
+                              {l.invoiceNumber && l.documentNumber ? ' · ' + l.invoiceNumber : ''}
+                            </div>
                             <div className="cell-sub">
-                              {formatDate(l.date)} · {l.thirdPartyName || 'Sin tercero'} · {formatMoney(Math.abs(l.amount))}
+                              {formatDate(l.date)} · {l.thirdPartyName || 'Sin tercero'} · Cuenta {l.accountCode} · {l.description || '—'}
                             </div>
                           </td>
-                          <td style={{ textAlign: 'right' }}>
-                            <button
-                              className="btn xs primary"
-                              onClick={() => {
-                                linkDianManual(doc.id, l.id);
-                                onClose();
-                              }}
-                            >
-                              Vincular
-                            </button>
-                          </td>
+                          <td className="tnum" style={{ textAlign: 'right' }}>{formatMoney(Math.abs(l.amount))}</td>
                         </tr>
                       ))}
                     </tbody>
                   </table>
                 )}
-                {manualQuery.trim() && manualCandidates.length === 0 && (
-                  <p className="sub mt-8">Sin resultados para "{manualQuery}".</p>
+                {picked.length > 0 && (
+                  <div className="row mt-8" style={{ gap: 8, alignItems: 'center', justifyContent: 'space-between' }}>
+                    <span className="sub">
+                      {picked.length} registro{picked.length > 1 ? 's' : ''} · suma {formatMoney(pickedSum)} · factura {formatMoney(doc.amount)}
+                      {doc.tax > 0 ? ' (sin IVA ' + formatMoney(doc.amount - doc.tax) + ')' : ''}
+                    </span>
+                    <button
+                      className="btn xs primary"
+                      onClick={() => {
+                        linkDianManual(doc.id, picked);
+                        setPicked([]);
+                        onClose();
+                      }}
+                    >
+                      Vincular {picked.length > 1 ? 'los ' + picked.length + ' registros' : 'registro'}
+                    </button>
+                  </div>
+                )}
+                {manualCandidates.length === 0 && (
+                  <p className="sub mt-8">
+                    {manualQuery.trim() ? 'Sin resultados para "' + manualQuery + '".' : 'El proveedor no tiene registros pendientes en el auxiliar: busque por número o nombre.'}
+                  </p>
                 )}
               </div>
             </>

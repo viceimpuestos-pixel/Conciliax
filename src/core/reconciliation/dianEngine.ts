@@ -396,7 +396,8 @@ export function scoreDianPair(doc: DianTx, ledger: LedgerTx, cfg: DianConfig, ct
         (multi ? what + ': d' : 'D') + 'iferencia de valor de ' + money(absDiff) +
         (comparedTo === 'BASE' ? ' frente a la base sin IVA' : '') +
         (comparedTo === 'BASE' && ledgerAbs > base && ledgerAbs < doc.amount
-          ? ' (la suma queda entre la base y el total: puede que ' + money(round2(ledgerAbs - base)) + ' del IVA de ' + money(doc.tax) + ' se haya llevado al gasto)'
+          ? ' (conceptos ' + money(ledgerAbs) + ' + IVA ' + money(round2(doc.amount - ledgerAbs)) + ' = total de la factura ' + money(doc.amount) +
+            ', pero la factura trae IVA ' + money(doc.tax) + ': ' + money(round2(ledgerAbs - base)) + ' del IVA quedó en el gasto o hay otra tarifa)'
           : '') +
         (tax.withholdings.length ? ' después de ' + whLabel : ''),
       points: 0,
@@ -741,20 +742,33 @@ export function reconcileDian(input: DianReconcileInput): DianReconciliationResu
   const ctxFor = (d: DianTx, l: LedgerTx): DianPairContext => ({ ...ctxOf(l), annuls: annulsOf.get(d.id) });
 
   /* --- 2. Vínculos manuales ------------------------------------------ */
+  // Varios vínculos al mismo documento = los conceptos de una factura que el
+  // usuario eligió juntos: se cruzan como un grupo y se compara la suma.
+  const manualByDian = new Map<string, LedgerTx[]>();
   for (const link of ov.manualLinks) {
-    const d = dianById.get(link.dianId);
     const l = ledgerById.get(link.ledgerId);
-    if (!d || !l) continue;
-    if (takenDian.has(d.id) || takenLedger.has(l.id)) continue;
-    if (ignoredDian.has(d.id) || ignoredLedger.has(l.id)) continue;
+    if (!l || !dianById.has(link.dianId)) continue;
+    const arr = manualByDian.get(link.dianId);
+    if (arr) arr.push(l);
+    else manualByDian.set(link.dianId, [l]);
+  }
+  for (const [dianId, picked] of manualByDian) {
+    const d = dianById.get(dianId)!;
+    if (takenDian.has(d.id) || ignoredDian.has(d.id)) continue;
+    const lines = picked.filter((x) => !takenLedger.has(x.id) && !ignoredLedger.has(x.id)).sort((a, b) => a.rowIndex - b.rowIndex);
+    if (!lines.length) continue;
+    const l = lines[0];
 
-    const s = withGroup(d, l, scoreDianPair(d, l, cfg, ctxFor(d, l)));
+    const s =
+      lines.length > 1
+        ? scoreDianPair(d, l, cfg, { ...ctxFor(d, l), group: lines })
+        : withGroup(d, l, scoreDianPair(d, l, cfg, ctxFor(d, l)));
     pushMatch({
       id: 'MD' + (matches.length + 1),
       dianId: d.id,
       ledgerId: l.id,
-      ledgerIds: s.ledgerIds.length ? s.ledgerIds : [l.id],
-      ledgerAmount: s.ledgerAmount,
+      ledgerIds: s.ledgerIds.length ? s.ledgerIds : lines.map((x) => x.id),
+      ledgerAmount: s.ledgerIds.length ? s.ledgerAmount : Math.abs(round2(lines.reduce((a, x) => a + x.amount, 0))),
       comparedTo: s.comparedTo,
       score: 100,
       status: 'CONCILIADO',

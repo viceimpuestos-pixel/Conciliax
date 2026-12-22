@@ -240,6 +240,36 @@ describe('factura con varios conceptos en el auxiliar', () => {
     expect(m.ledgerAmount).toBe(2565648);
     expect(r.status('142337124')).toBe('DIF_VALOR');
     expect(m.reasons.some((x) => x.code === 'DOCUMENTO_PREFIJO')).toBe(true);
-    expect(m.reasons.map((x) => x.label).join(' ')).toContain('se haya llevado al gasto');
+    expect(m.reasons.map((x) => x.label).join(' ')).toContain('del IVA quedó en el gasto');
+  });
+  it('vínculo manual de varios registros: se suman como una sola factura', () => {
+    const ds = sheet(DIAN_H, [['Factura electrónica', '900111222', 'CLIENTE UNO SAS', 'ZZ', '777', '01/10/2026', 1190000, 190000]]);
+    const ls = sheet(LEDGER_H, [
+      ['03/10/2026', '51952501', '900111222', 'CLIENTE UNO SAS', 'X-1', 'ASEO', 700000, 0],
+      ['03/10/2026', '51952502', '900111222', 'CLIENTE UNO SAS', 'X-2', 'CAFETERIA', 300000, 0],
+      ['03/10/2026', '51952502', '900111222', 'CLIENTE UNO SAS', 'X-3', 'OTRA', 55000, 0],
+    ]);
+    const dian = buildDianDataset(ds, detectMapping(ds, 'dian').mapping);
+    const ledger = buildLedgerDataset(ls, detectMapping(ls, 'ledger').mapping, { ledgerSign: 'credito-ingreso' });
+    const result = reconcileDian({
+      dian: dian.rows,
+      ledger: ledger.rows,
+      config: DEFAULT_DIAN_CONFIG,
+      overrides: {
+        ...EMPTY_DIAN_OVERRIDES,
+        manualLinks: [
+          { dianId: dian.rows[0].id, ledgerId: ledger.rows[0].id },
+          { dianId: dian.rows[0].id, ledgerId: ledger.rows[1].id },
+        ],
+      },
+    });
+    const m = result.byDian.get(dian.rows[0].id)!;
+    expect(m.origin).toBe('manual');
+    expect(m.ledgerIds).toEqual([ledger.rows[0].id, ledger.rows[1].id]);
+    expect(m.ledgerAmount).toBe(1000000);
+    expect(m.amountDiff).toBe(0);
+    expect(result.ledgerStatus.get(ledger.rows[0].id)).toBe('CONCILIADO');
+    expect(result.ledgerStatus.get(ledger.rows[1].id)).toBe('CONCILIADO');
+    expect(result.ledgerStatus.get(ledger.rows[2].id)).not.toBe('CONCILIADO');
   });
 });
