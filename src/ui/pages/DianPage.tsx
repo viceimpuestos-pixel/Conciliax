@@ -8,12 +8,13 @@
  * de UI y el mismo `buildLedgerDataset` del lado contable.
  */
 
-import React, { useMemo, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { useStore } from '../../state/store';
 import type { DianMatch, DianMatchStatus, DianReconciliationResult, DianTx, FieldSpec, LedgerTx } from '../../core/types';
 import { DIAN_STATUS_LABEL } from '../../core/types';
 import { exportDianCross } from '../../core/export/dianExcel';
 import { DOC_KIND_LABEL, dianDocKind, kindSign, ledgerDocKind, type DocKind } from '../../core/reconciliation/dianDocKind';
+import { DIAN_NOTE_SUGGESTIONS, dianNoteKey, ledgerNoteKey } from '../../core/reconciliation/dianNotes';
 import { formatDate } from '../../core/normalize/dates';
 import { formatMoney, formatNumber } from '../../core/normalize/money';
 import { formatNit } from '../../core/normalize/nit';
@@ -380,7 +381,53 @@ function DianMapRow({
 
 type Tab = 'dian' | 'ledger';
 
+const NOTE_LIST_ID = 'dian-observaciones';
+
+/**
+ * Casilla de observación: texto libre con conceptos sugeridos. Se guarda al
+ * salir de la casilla o con Enter; Escape descarta el cambio.
+ */
+function NoteInput({ noteKey }: { noteKey: string }) {
+  const saved = useStore((s) => s.dianNotes[noteKey] ?? '');
+  const setDianNote = useStore((s) => s.setDianNote);
+  const [draft, setDraft] = useState(saved);
+  useEffect(() => setDraft(saved), [saved]);
+
+  const save = (text: string) => {
+    if (text.trim() !== saved) setDianNote(noteKey, text);
+    else setDraft(saved);
+  };
+  // Si la casilla desaparece sin perder el foco (se cierra el detalle), se guarda igual.
+  const latest = useRef({ draft, save });
+  latest.current = { draft, save };
+  useEffect(() => () => latest.current.save(latest.current.draft), []);
+
+  return (
+    <input
+      type="text"
+      className={'note-input' + (saved ? ' filled' : '')}
+      list={NOTE_LIST_ID}
+      aria-label="Observación"
+      placeholder="Agregar observación…"
+      title={draft}
+      value={draft}
+      onClick={(e) => e.stopPropagation()}
+      onChange={(e) => setDraft(e.target.value)}
+      onBlur={() => save(draft)}
+      onKeyDown={(e) => {
+        if (e.key === 'Enter') save(draft);
+        if (e.key === 'Escape') {
+          e.stopPropagation();
+          setDraft(saved);
+        }
+      }}
+    />
+  );
+}
+
 function DianResultsView() {
+  const notes = useStore((s) => s.dianNotes);
+  const dianError = useStore((s) => s.dianError);
   const dianDataset = useStore((s) => s.dianDataset);
   const dianLedgerDataset = useStore((s) => s.dianLedgerDataset);
   const dianResult = useStore((s) => s.dianResult);
@@ -392,6 +439,8 @@ function DianResultsView() {
   const [search, setSearch] = useState('');
   const [estado, setEstado] = useState<DianMatchStatus | 'todos'>('todos');
   const [tipo, setTipo] = useState<DocKind | 'todos'>('todos');
+  /** 'todas', 'con', 'sin' o '=' + el texto de una observación. */
+  const [nota, setNota] = useState('todas');
   const [openDoc, setOpenDoc] = useState<DianTx | null>(null);
   const [openLedger, setOpenLedger] = useState<LedgerTx | null>(null);
 
@@ -399,21 +448,34 @@ function DianResultsView() {
 
   const kpis = useMemo(() => computeDianKpis(dianDataset.rows, dianLedgerDataset.rows, dianResult), [dianDataset, dianLedgerDataset, dianResult]);
 
+  // Observaciones escritas en la pestaña visible, para el filtro.
+  const usedNotes = useMemo(() => {
+    const keys = tab === 'dian' ? dianDataset.rows.map(dianNoteKey) : dianLedgerDataset.rows.map(ledgerNoteKey);
+    return [...new Set(keys.map((k) => notes[k]).filter(Boolean))].sort((a, b) => a.localeCompare(b, 'es'));
+  }, [tab, dianDataset, dianLedgerDataset, notes]);
+  // Si se borró la última observación del filtro elegido, se vuelve a mostrar todo.
+  const notaActiva = nota.startsWith('=') && !usedNotes.includes(nota.slice(1)) ? 'todas' : nota;
+  const passesNote = (note: string) =>
+    notaActiva === 'todas' || (notaActiva === 'con' ? !!note : notaActiva === 'sin' ? !note : note === notaActiva.slice(1));
+
   const dianRows = useMemo(() => {
     const q = search.trim().toLowerCase();
     return dianDataset.rows.filter((d) => {
       const status = dianResult.dianStatus.get(d.id) ?? 'NO_CONCILIADO';
       if (estado !== 'todos' && status !== estado) return false;
       if (tipo !== 'todos' && dianDocKind(d) !== tipo) return false;
+      const note = notes[dianNoteKey(d)] ?? '';
+      if (!passesNote(note)) return false;
       if (!q) return true;
       return (
         d.thirdPartyName.toLowerCase().includes(q) ||
         d.nit.includes(q) ||
         d.number.toLowerCase().includes(q) ||
-        d.prefix.toLowerCase().includes(q)
+        d.prefix.toLowerCase().includes(q) ||
+        note.toLowerCase().includes(q)
       );
     });
-  }, [dianDataset, dianResult, search, estado, tipo]);
+  }, [dianDataset, dianResult, search, estado, tipo, notaActiva, notes]);
 
   const ledgerRows = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -421,15 +483,18 @@ function DianResultsView() {
       const status = dianResult.ledgerStatus.get(l.id) ?? 'NO_CONCILIADO';
       if (estado !== 'todos' && status !== estado) return false;
       if (tipo !== 'todos' && (ledgerDocKind(l) ?? 'FACTURA') !== tipo) return false;
+      const note = notes[ledgerNoteKey(l)] ?? '';
+      if (!passesNote(note)) return false;
       if (!q) return true;
       return (
         l.thirdPartyName.toLowerCase().includes(q) ||
         l.thirdPartyId.includes(q) ||
         l.documentNumber.toLowerCase().includes(q) ||
-        l.description.toLowerCase().includes(q)
+        l.description.toLowerCase().includes(q) ||
+        note.toLowerCase().includes(q)
       );
     });
-  }, [dianLedgerDataset, dianResult, search, estado, tipo]);
+  }, [dianLedgerDataset, dianResult, search, estado, tipo, notaActiva, notes]);
 
   const dianColumns: Column<DianTx>[] = [
     {
@@ -472,6 +537,14 @@ function DianResultsView() {
       sortValue: (d) => dianResult.byDian.get(d.id)?.score ?? -1,
       exportValue: (d) => dianResult.byDian.get(d.id)?.score ?? '',
     },
+    {
+      key: 'nota',
+      header: 'Observación',
+      render: (d) => <NoteInput noteKey={dianNoteKey(d)} />,
+      sortValue: (d) => notes[dianNoteKey(d)] || null,
+      exportValue: (d) => notes[dianNoteKey(d)] ?? '',
+      width: 230,
+    },
   ];
 
   const ledgerColumns: Column<LedgerTx>[] = [
@@ -495,6 +568,14 @@ function DianResultsView() {
       sortValue: (l) => kindSign(ledgerDocKind(l)) * Math.abs(l.amount),
       align: 'right',
     },
+    {
+      key: 'nota',
+      header: 'Observación',
+      render: (l) => <NoteInput noteKey={ledgerNoteKey(l)} />,
+      sortValue: (l) => notes[ledgerNoteKey(l)] || null,
+      exportValue: (l) => notes[ledgerNoteKey(l)] ?? '',
+      width: 230,
+    },
   ];
 
   return (
@@ -517,7 +598,7 @@ function DianResultsView() {
               exportDianCross(dianDataset.rows, dianLedgerDataset.rows, dianResult, {
                 dianFile: dianDataset.fileName,
                 ledgerFile: dianLedgerDataset.fileName,
-              })
+              }, notes)
             }
           >
             <IconDownload size={14} /> Exportar cruce a Excel
@@ -527,6 +608,13 @@ function DianResultsView() {
           </button>
         </div>
       </div>
+
+      {dianError && <Notice type="error">{dianError}</Notice>}
+      <datalist id={NOTE_LIST_ID}>
+        {[...new Set([...DIAN_NOTE_SUGGESTIONS, ...usedNotes])].map((n) => (
+          <option key={n} value={n} />
+        ))}
+      </datalist>
 
       <div className="kpi-grid mb-16">
         <Kpi label="Documentos DIAN" value={formatNumber(kpis.totalDian)} foot={formatMoney(kpis.valorDian) + ' en total'} />
@@ -566,6 +654,18 @@ function DianResultsView() {
             {Object.entries(DIAN_STATUS_LABEL).map(([k, v]) => (
               <option key={k} value={k}>
                 {v}
+              </option>
+            ))}
+          </select>
+        </Field>
+        <Field label="Observación" width="md">
+          <select value={notaActiva} onChange={(e) => setNota(e.target.value)}>
+            <option value="todas">Todas</option>
+            <option value="con">Con observación</option>
+            <option value="sin">Sin observación</option>
+            {usedNotes.map((n) => (
+              <option key={n} value={'=' + n}>
+                {n}
               </option>
             ))}
           </select>
@@ -961,6 +1061,12 @@ function DianDocDetail({
         </div>
       </div>
 
+      <div className="mt-16">
+        <Field label="Observación" width="auto">
+          <NoteInput noteKey={dianNoteKey(doc)} />
+        </Field>
+      </div>
+
       <div className="row mt-16" style={{ gap: 8, justifyContent: 'flex-end' }}>
         {status === 'ANULADO_NC' && (
           <span className="badge neutral">
@@ -1033,6 +1139,12 @@ function LedgerDetail({
       ) : (
         <Notice type="warning">No se encontró un documento electrónico DIAN que soporte este registro contable.</Notice>
       )}
+
+      <div className="mt-16">
+        <Field label="Observación" width="auto">
+          <NoteInput noteKey={ledgerNoteKey(row)} />
+        </Field>
+      </div>
 
       <div className="row mt-16" style={{ gap: 8, justifyContent: 'flex-end' }}>
         <button className="btn" onClick={() => { toggleIgnoreDian('ledger', row.id); onClose(); }}>

@@ -481,6 +481,14 @@ td.strong { font-weight: 600; }
   border-color: var(--blue-500); box-shadow: 0 0 0 3px var(--blue-50);
 }
 .field input::placeholder { color: var(--grey-400); }
+.note-input { width: 100%; }
+td .note-input {
+  min-width: 190px; height: 28px; padding: 0 8px; font: inherit; font-size: 12px;
+  color: var(--grey-600); background: transparent; border: 1px solid var(--grey-200); border-radius: 6px;
+}
+td .note-input.filled { background: var(--amber-50); border-color: #f3e0b8; }
+td .note-input:focus { outline: none; border-color: var(--blue-600); background: #fff; }
+td .note-input::placeholder { color: var(--grey-400); }
 .field.w-sm input, .field.w-sm select { width: 118px; }
 .field.w-md input, .field.w-md select { width: 168px; }
 .field.w-lg input, .field.w-lg select { width: 230px; }

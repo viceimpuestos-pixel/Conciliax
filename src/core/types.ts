@@ -468,7 +468,6 @@ export interface DianManualOverrides {
   ignoredDian: string[];
   ignoredLedger: string[];
   reviewed: string[];
-  notes: Record<string, string>;
 }
 
 export const EMPTY_DIAN_OVERRIDES: DianManualOverrides = {
@@ -478,5 +477,4 @@ export const EMPTY_DIAN_OVERRIDES: DianManualOverrides = {
   ignoredDian: [],
   ignoredLedger: [],
   reviewed: [],
-  notes: {},
 };
