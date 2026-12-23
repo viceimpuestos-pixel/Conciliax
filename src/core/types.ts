@@ -359,7 +359,9 @@ export type DianMatchStatus =
   | 'NO_VALIDO'
   | 'ANULADO_NC'
   | 'FUERA_DE_ALCANCE'
-  | 'IGNORADO';
+  | 'IGNORADO'
+  /** Pendiente que el usuario marcó como revisado (ver `dianReviewed.ts`); el motor nunca lo asigna. */
+  | 'REVISADO';
 
 export const DIAN_STATUS_LABEL: Record<DianMatchStatus, string> = {
   CONCILIADO: 'Conciliado',
@@ -372,6 +374,7 @@ export const DIAN_STATUS_LABEL: Record<DianMatchStatus, string> = {
   ANULADO_NC: 'Anulada con nota crédito',
   FUERA_DE_ALCANCE: 'Fuera de alcance (tercero sin documentos DIAN)',
   IGNORADO: 'Ignorado',
+  REVISADO: 'Revisado',
 };
 
 export interface DianMatchReason {
@@ -467,7 +470,6 @@ export interface DianManualOverrides {
   manualLinks: { dianId: string; ledgerId: string }[];
   ignoredDian: string[];
   ignoredLedger: string[];
-  reviewed: string[];
 }
 
 export const EMPTY_DIAN_OVERRIDES: DianManualOverrides = {
@@ -476,5 +478,4 @@ export const EMPTY_DIAN_OVERRIDES: DianManualOverrides = {
   manualLinks: [],
   ignoredDian: [],
   ignoredLedger: [],
-  reviewed: [],
 };

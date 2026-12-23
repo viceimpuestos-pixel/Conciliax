@@ -15,6 +15,7 @@ import { DIAN_STATUS_LABEL } from '../../core/types';
 import { exportDianCross } from '../../core/export/dianExcel';
 import { DOC_KIND_LABEL, dianDocKind, kindSign, ledgerDocKind, type DocKind } from '../../core/reconciliation/dianDocKind';
 import { DIAN_NOTE_SUGGESTIONS, dianNoteKey, ledgerNoteKey } from '../../core/reconciliation/dianNotes';
+import { applyReviewed, canReview, isPending, reviewKeys } from '../../core/reconciliation/dianReviewed';
 import { formatDate } from '../../core/normalize/dates';
 import { formatMoney, formatNumber } from '../../core/normalize/money';
 import { formatNit } from '../../core/normalize/nit';
@@ -425,26 +426,52 @@ function NoteInput({ noteKey }: { noteKey: string }) {
   );
 }
 
+/** Casilla "Revisado": saca el documento de los pendientes por conciliar. */
+function ReviewedCheck({ status, keys, label }: { status: DianMatchStatus; keys: () => string[]; label?: string }) {
+  const setDianReviewed = useStore((s) => s.setDianReviewed);
+  if (!canReview(status)) return null;
+  return (
+    <label className="review-check" onClick={(e) => e.stopPropagation()} title="Marcar como revisado: sale de los pendientes por conciliar">
+      <input
+        type="checkbox"
+        aria-label="Revisado"
+        checked={status === 'REVISADO'}
+        onChange={(e) => setDianReviewed(keys(), e.target.checked)}
+      />
+      {label}
+    </label>
+  );
+}
+
 function DianResultsView() {
   const notes = useStore((s) => s.dianNotes);
   const dianError = useStore((s) => s.dianError);
   const dianDataset = useStore((s) => s.dianDataset);
   const dianLedgerDataset = useStore((s) => s.dianLedgerDataset);
-  const dianResult = useStore((s) => s.dianResult);
+  const reviewed = useStore((s) => s.dianReviewed);
+  const engineResult = useStore((s) => s.dianResult);
   const dianLastRunAt = useStore((s) => s.dianLastRunAt);
   const runDian = useStore((s) => s.runDian);
   const backToDianImport = useStore((s) => s.backToDianImport);
 
   const [tab, setTab] = useState<Tab>('dian');
   const [search, setSearch] = useState('');
-  const [estado, setEstado] = useState<DianMatchStatus | 'todos'>('todos');
+  const [estado, setEstado] = useState<DianMatchStatus | 'todos' | 'pendientes'>('todos');
   const [tipo, setTipo] = useState<DocKind | 'todos'>('todos');
   /** 'todas', 'con', 'sin' o '=' + el texto de una observación. */
   const [nota, setNota] = useState('todas');
   const [openDoc, setOpenDoc] = useState<DianTx | null>(null);
   const [openLedger, setOpenLedger] = useState<LedgerTx | null>(null);
 
-  if (!dianDataset || !dianLedgerDataset || !dianResult) return null;
+  if (!dianDataset || !dianLedgerDataset || !engineResult) return null;
+
+  // Lo que se muestra: el cruce del motor con las marcas de revisado encima.
+  const dianResult = useMemo(
+    () => applyReviewed(dianDataset.rows, dianLedgerDataset.rows, engineResult, reviewed),
+    [dianDataset, dianLedgerDataset, engineResult, reviewed],
+  );
+  const passesStatus = (status: DianMatchStatus) =>
+    estado === 'todos' || (estado === 'pendientes' ? isPending(status) : status === estado);
 
   const kpis = useMemo(() => computeDianKpis(dianDataset.rows, dianLedgerDataset.rows, dianResult), [dianDataset, dianLedgerDataset, dianResult]);
 
@@ -462,7 +489,7 @@ function DianResultsView() {
     const q = search.trim().toLowerCase();
     return dianDataset.rows.filter((d) => {
       const status = dianResult.dianStatus.get(d.id) ?? 'NO_CONCILIADO';
-      if (estado !== 'todos' && status !== estado) return false;
+      if (!passesStatus(status)) return false;
       if (tipo !== 'todos' && dianDocKind(d) !== tipo) return false;
       const note = notes[dianNoteKey(d)] ?? '';
       if (!passesNote(note)) return false;
@@ -481,7 +508,7 @@ function DianResultsView() {
     const q = search.trim().toLowerCase();
     return dianLedgerDataset.rows.filter((l) => {
       const status = dianResult.ledgerStatus.get(l.id) ?? 'NO_CONCILIADO';
-      if (estado !== 'todos' && status !== estado) return false;
+      if (!passesStatus(status)) return false;
       if (tipo !== 'todos' && (ledgerDocKind(l) ?? 'FACTURA') !== tipo) return false;
       const note = notes[ledgerNoteKey(l)] ?? '';
       if (!passesNote(note)) return false;
@@ -504,6 +531,13 @@ function DianResultsView() {
       sortValue: (d) => dianResult.dianStatus.get(d.id) ?? '',
       exportValue: (d) => DIAN_STATUS_LABEL[dianResult.dianStatus.get(d.id) ?? 'NO_CONCILIADO'],
       width: 170,
+    },
+    {
+      key: 'revisado',
+      header: 'Revisado',
+      render: (d) => <ReviewedCheck status={dianResult.dianStatus.get(d.id) ?? 'NO_CONCILIADO'} keys={() => reviewKeys({ dian: d }, dianDataset.rows, dianLedgerDataset.rows, engineResult)} />,
+      sortValue: (d) => (dianResult.dianStatus.get(d.id) === 'REVISADO' ? 1 : 0),
+      exportValue: (d) => (dianResult.dianStatus.get(d.id) === 'REVISADO' ? 'Sí' : ''),
     },
     { key: 'fecha', header: 'Fecha', render: (d) => formatDate(d.issueDate), sortValue: (d) => d.issueDate?.getTime() ?? 0, exportValue: (d) => formatDate(d.issueDate), nowrap: true },
     {
@@ -556,6 +590,13 @@ function DianResultsView() {
       exportValue: (l) => DIAN_STATUS_LABEL[dianResult.ledgerStatus.get(l.id) ?? 'NO_CONCILIADO'],
       width: 170,
     },
+    {
+      key: 'revisado',
+      header: 'Revisado',
+      render: (l) => <ReviewedCheck status={dianResult.ledgerStatus.get(l.id) ?? 'NO_CONCILIADO'} keys={() => reviewKeys({ ledger: l }, dianDataset.rows, dianLedgerDataset.rows, engineResult)} />,
+      sortValue: (l) => (dianResult.ledgerStatus.get(l.id) === 'REVISADO' ? 1 : 0),
+      exportValue: (l) => (dianResult.ledgerStatus.get(l.id) === 'REVISADO' ? 'Sí' : ''),
+    },
     { key: 'fecha', header: 'Fecha', render: (l) => formatDate(l.date), sortValue: (l) => l.date?.getTime() ?? 0, exportValue: (l) => formatDate(l.date), nowrap: true },
     { key: 'doc', header: 'Documento', render: (l) => l.documentNumber || '—', sortValue: (l) => l.documentNumber },
     { key: 'tercero', header: 'Tercero', render: (l) => l.thirdPartyName || '—', sortValue: (l) => l.thirdPartyName },
@@ -595,10 +636,10 @@ function DianResultsView() {
           <button
             className="btn primary"
             onClick={() =>
-              exportDianCross(dianDataset.rows, dianLedgerDataset.rows, dianResult, {
+              exportDianCross(dianDataset.rows, dianLedgerDataset.rows, engineResult, {
                 dianFile: dianDataset.fileName,
                 ledgerFile: dianLedgerDataset.fileName,
-              }, notes)
+              }, notes, reviewed)
             }
           >
             <IconDownload size={14} /> Exportar cruce a Excel
@@ -624,7 +665,8 @@ function DianResultsView() {
         <Kpi label="Registros sin soporte DIAN" value={formatNumber(kpis.ledgerSinDian)} tone={kpis.ledgerSinDian ? 'amber' : 'green'} foot={formatMoney(kpis.valorLedgerSinDian)} />
         <Kpi label="Diferencias de valor" value={formatNumber(kpis.difValor)} tone={kpis.difValor ? 'red' : 'green'} foot="Mismo documento, valor distinto" />
         <Kpi label="No requieren registro" value={formatNumber(kpis.noValidos)} foot="Rechazados, anulados o anulados con nota crédito" />
-        <Kpi label="% conciliado" value={kpis.porcentaje.toFixed(1) + '%'} tone={kpis.porcentaje >= 90 ? 'green' : kpis.porcentaje >= 70 ? 'amber' : 'red'} foot="Sobre documentos válidos" />
+        <Kpi label="Revisados" value={formatNumber(kpis.revisados)} foot="Marcados por usted; ya no cuentan como pendientes" />
+        <Kpi label="% conciliado" value={kpis.porcentaje.toFixed(1) + '%'} tone={kpis.porcentaje >= 90 ? 'green' : kpis.porcentaje >= 70 ? 'amber' : 'red'} foot={kpis.revisados ? 'Sobre documentos válidos, sin los revisados' : 'Sobre documentos válidos'} />
       </div>
 
       <div className="filter-bar mb-16">
@@ -649,8 +691,9 @@ function DianResultsView() {
           </select>
         </Field>
         <Field label="Estado" width="md">
-          <select value={estado} onChange={(e) => setEstado(e.target.value as DianMatchStatus | 'todos')}>
+          <select value={estado} onChange={(e) => setEstado(e.target.value as DianMatchStatus | 'todos' | 'pendientes')}>
             <option value="todos">Todos</option>
+            <option value="pendientes">Pendientes por conciliar</option>
             {Object.entries(DIAN_STATUS_LABEL).map(([k, v]) => (
               <option key={k} value={k}>
                 {v}
@@ -698,7 +741,7 @@ function DianResultsView() {
         <DianDocDetail
           doc={openDoc}
           ledger={dianLedgerDataset.rows}
-          result={dianResult}
+          result={engineResult}
           onClose={() => setOpenDoc(null)}
         />
       )}
@@ -706,7 +749,7 @@ function DianResultsView() {
         <LedgerDetail
           row={openLedger}
           dian={dianDataset.rows}
-          result={dianResult}
+          result={engineResult}
           onClose={() => setOpenLedger(null)}
         />
       )}
@@ -747,6 +790,7 @@ interface DianKpis {
   valorLedgerSinDian: number;
   difValor: number;
   noValidos: number;
+  revisados: number;
   porcentaje: number;
 }
 
@@ -759,6 +803,7 @@ function computeDianKpis(dian: DianTx[], ledger: LedgerTx[], result: DianReconci
   let valorDianSinLedger = 0;
   let difValor = 0;
   let noValidos = 0;
+  let revisados = 0;
 
   for (const d of dian) {
     valorDian += d.amount;
@@ -773,6 +818,8 @@ function computeDianKpis(dian: DianTx[], ledger: LedgerTx[], result: DianReconci
       difValor++;
     } else if (status === 'NO_VALIDO' || status === 'ANULADO_NC') {
       noValidos++;
+    } else if (status === 'REVISADO') {
+      revisados++;
     }
   }
 
@@ -787,7 +834,7 @@ function computeDianKpis(dian: DianTx[], ledger: LedgerTx[], result: DianReconci
     }
   }
 
-  const validos = dian.length - noValidos;
+  const validos = dian.length - noValidos - revisados;
   const porcentaje = validos > 0 ? (conciliados / validos) * 100 : 0;
 
   return {
@@ -803,6 +850,7 @@ function computeDianKpis(dian: DianTx[], ledger: LedgerTx[], result: DianReconci
     valorLedgerSinDian,
     difValor,
     noValidos,
+    revisados,
     porcentaje,
   };
 }
@@ -843,6 +891,7 @@ function DianDocDetail({
   const linkDianManual = useStore((s) => s.linkDianManual);
   const unlinkDian = useStore((s) => s.unlinkDian);
   const toggleIgnoreDian = useStore((s) => s.toggleIgnoreDian);
+  const reviewed = useStore((s) => s.dianReviewed);
   const [manualQuery, setManualQuery] = useState('');
 
   const status = result.dianStatus.get(doc.id) ?? 'NO_CONCILIADO';
@@ -1065,6 +1114,11 @@ function DianDocDetail({
         <Field label="Observación" width="auto">
           <NoteInput noteKey={dianNoteKey(doc)} />
         </Field>
+        <ReviewedCheck
+          label="Revisado: quitar de los pendientes por conciliar"
+          status={canReview(status) && reviewed[dianNoteKey(doc)] ? 'REVISADO' : status}
+          keys={() => reviewKeys({ dian: doc }, [doc], ledger, result)}
+        />
       </div>
 
       <div className="row mt-16" style={{ gap: 8, justifyContent: 'flex-end' }}>
@@ -1116,6 +1170,7 @@ function LedgerDetail({
   onClose: () => void;
 }) {
   const toggleIgnoreDian = useStore((s) => s.toggleIgnoreDian);
+  const reviewed = useStore((s) => s.dianReviewed);
   const status = result.ledgerStatus.get(row.id) ?? 'NO_CONCILIADO';
   const match = result.byLedger.get(row.id);
   const matchedDoc = match ? dian.find((d) => d.id === match.dianId) : null;
@@ -1144,6 +1199,11 @@ function LedgerDetail({
         <Field label="Observación" width="auto">
           <NoteInput noteKey={ledgerNoteKey(row)} />
         </Field>
+        <ReviewedCheck
+          label="Revisado: quitar de los pendientes por conciliar"
+          status={canReview(status) && reviewed[ledgerNoteKey(row)] ? 'REVISADO' : status}
+          keys={() => reviewKeys({ ledger: row }, dian, useStore.getState().dianLedgerDataset?.rows ?? [row], result)}
+        />
       </div>
 
       <div className="row mt-16" style={{ gap: 8, justifyContent: 'flex-end' }}>

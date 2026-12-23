@@ -33,7 +33,7 @@ import {
   reconcileDian,
   type DianConfig,
 } from '../core/reconciliation/dianEngine';
-import { loadDianNotes, saveDianNotes, type DianNotes } from '../core/reconciliation/dianNotes';
+import { loadDianNotes, loadDianReviewed, saveDianNotes, saveDianReviewed, type DianNotes, type DianReviewed } from '../core/reconciliation/dianNotes';
 import { generateDemoSheets } from '../core/demo/sampleData';
 import { generateDianDemoSheets } from '../core/demo/dianSampleData';
 import { reconcileAll, type ConsolidatedResult, type StatementInput } from '../core/analytics/consolidated';
@@ -221,6 +221,9 @@ interface AppState {
   /** Observaciones del usuario por documento (ver `dianNotes.ts`); se conservan en el navegador. */
   dianNotes: DianNotes;
   setDianNote: (key: string, note: string) => void;
+  /** Pendientes marcados como revisados (ver `dianReviewed.ts`); se conservan en el navegador. */
+  dianReviewed: DianReviewed;
+  setDianReviewed: (keys: string[], value: boolean) => void;
 }
 
 const emptySlot = (): ImportSlot => ({ file: null, mapping: {}, detection: null, fileName: '' });
@@ -921,6 +924,20 @@ export const useStore = create<AppState>((set, get) => ({
     });
     get().log(list.includes(id) ? 'Movimiento reactivado (DIAN)' : 'Movimiento ignorado (DIAN)', id, [id]);
     void get().runDian();
+  },
+
+  dianReviewed: loadDianReviewed() ?? {},
+  setDianReviewed(keys, value) {
+    const next = { ...(loadDianReviewed() ?? get().dianReviewed) };
+    for (const key of keys) {
+      if (value) next[key] = new Date().toISOString();
+      else delete next[key];
+    }
+    set({ dianReviewed: next });
+    if (!saveDianReviewed(next)) {
+      set({ dianError: 'El navegador no permitió guardar la marca de revisado: se perderá al cerrar la página. Exporte el cruce a Excel para conservarla.' });
+    }
+    get().log(value ? 'Marcado como revisado (DIAN)' : 'Marca de revisado retirada (DIAN)', keys.join(' + '), keys);
   },
 
   dianNotes: loadDianNotes() ?? {},
