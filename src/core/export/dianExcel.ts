@@ -17,7 +17,8 @@ import { formatNit } from '../normalize/nit';
 import { normalizeText } from '../normalize/text';
 import { isPaymentLine, isSelfWithholding, isSettlementLine, isTaxLine } from '../reconciliation/dianTaxes';
 import { dianDocKind, DOC_KIND_LABEL, kindSign, ledgerDocKind, type DocKind } from '../reconciliation/dianDocKind';
-import { dianNoteKey, ledgerNoteKey, type DianNotes } from '../reconciliation/dianNotes';
+import { dianNoteKey, ledgerNoteKey, type DianNotes, type DianReviewed } from '../reconciliation/dianNotes';
+import { applyReviewed } from '../reconciliation/dianReviewed';
 import { normalizeRef } from '../normalize/text';
 
 export interface DianCrossRow {
@@ -52,7 +53,8 @@ function observation(status: string, m: DianMatch | undefined): string {
 }
 
 /** Filas del reporte cruzado (también se usan en pruebas). */
-export function buildDianCrossRows(dian: DianTx[], ledger: LedgerTx[], result: DianReconciliationResult, notes: DianNotes = {}): DianCrossRow[] {
+export function buildDianCrossRows(dian: DianTx[], ledger: LedgerTx[], result: DianReconciliationResult, notes: DianNotes = {}, reviewed: DianReviewed = {}): DianCrossRow[] {
+  const shown = applyReviewed(dian, ledger, result, reviewed);
   const ledgerById = new Map(ledger.map((l) => [l.id, l]));
   const dianById = new Map(dian.map((d) => [d.id, d]));
   const rows: DianCrossRow[] = [];
@@ -173,6 +175,8 @@ export function buildDianCrossRows(dian: DianTx[], ledger: LedgerTx[], result: D
         detail.push(kind === 'NOTA_CREDITO' ? 'Nota crédito de la factura ' + pairName : 'Tiene la nota crédito ' + pairName + ' por el mismo valor');
       }
     }
+    const isReviewed = shown.dianStatus.get(d.id) === 'REVISADO';
+    if (isReviewed) detail.unshift('Estado del cruce antes de revisar: ' + observation(status, m));
     if (m && m.daysDiff !== null && Math.abs(m.daysDiff) > 0) detail.push(Math.abs(m.daysDiff) + ' día(s) entre la emisión y el registro');
 
     rows.push({
@@ -189,7 +193,7 @@ export function buildDianCrossRows(dian: DianTx[], ledger: LedgerTx[], result: D
       totalContab: l ? r2(sign * ledgerTotal) : null,
       retenciones: ret !== null ? r2(sign * ret) : null,
       diferencia: l ? r2(sign * (m?.amountDiff ?? 0)) : r2(sign * d.amount),
-      observacion: observation(status, m),
+      observacion: isReviewed ? 'Revisado' : observation(status, m),
       observacionManual: [...new Set([notes[dianNoteKey(d)], ...groupLines.map((x) => notes[ledgerNoteKey(x)])].filter(Boolean))].join(' · '),
       detalle: detail.join(' · '),
       kind,
@@ -256,7 +260,7 @@ export function buildDianCrossRows(dian: DianTx[], ledger: LedgerTx[], result: D
       totalContab: r2(sign * Math.abs(l.amount)),
       retenciones: null,
       diferencia: r2(-sign * Math.abs(l.amount)),
-      observacion: status === 'IGNORADO' ? 'Ignorado' : operation ? 'Pago a terceros (DO)' : 'No conciliado',
+      observacion: shown.ledgerStatus.get(l.id) === 'REVISADO' ? 'Revisado' : status === 'IGNORADO' ? 'Ignorado' : operation ? 'Pago a terceros (DO)' : 'No conciliado',
       observacionManual: notes[ledgerNoteKey(l)] ?? '',
       detalle: operation
         ? 'Gasto de la operación DO ' + operation + ' por cuenta del cliente: la factura suele ir a nombre del importador, por eso no aparece en el reporte DIAN de la agencia' +
@@ -347,7 +351,7 @@ export function isInvoiceRegistration(l: LedgerTx, voucherHasSettlement = true, 
 }
 
 /**
- * Todo lo que tiene observación del usuario, incluidos los registros contables
+ * Todo lo que tiene observación o marca de revisado, incluidos los registros contables
  * que no salen en la hoja del cruce (gastos, IVA, pagos…).
  */
 export function buildDianNoteRows(dian: DianTx[], ledger: LedgerTx[], result: DianReconciliationResult, notes: DianNotes) {
@@ -367,14 +371,14 @@ export function buildDianNoteRows(dian: DianTx[], ledger: LedgerTx[], result: Di
   });
   return [
     ...dian.flatMap((d) => {
-      const note = notes[dianNoteKey(d)];
+      const note = notes[dianNoteKey(d)] ?? '';
       const doc = (d.prefix ? d.prefix + ' ' : '') + d.number;
-      return note ? [row('DIAN', d.issueDate, dianDocKind(d), doc, d.nit, d.thirdPartyName, d.amount, result.dianStatus.get(d.id), note)] : [];
+      return note || result.dianStatus.get(d.id) === 'REVISADO' ? [row('DIAN', d.issueDate, dianDocKind(d), doc, d.nit, d.thirdPartyName, d.amount, result.dianStatus.get(d.id), note)] : [];
     }),
     ...ledger.flatMap((l) => {
-      const note = notes[ledgerNoteKey(l)];
+      const note = notes[ledgerNoteKey(l)] ?? '';
       const doc = [l.documentNumber, l.invoiceNumber].filter(Boolean).join(' · ') || l.description;
-      return note ? [row('Contabilidad', l.date, ledgerDocKind(l), doc, l.thirdPartyId, l.thirdPartyName, l.amount, result.ledgerStatus.get(l.id), note)] : [];
+      return note || result.ledgerStatus.get(l.id) === 'REVISADO' ? [row('Contabilidad', l.date, ledgerDocKind(l), doc, l.thirdPartyId, l.thirdPartyName, l.amount, result.ledgerStatus.get(l.id), note)] : [];
     }),
   ];
 }
@@ -405,9 +409,10 @@ export function exportDianCross(
   result: DianReconciliationResult,
   meta: { dianFile: string; ledgerFile: string },
   notes: DianNotes = {},
+  reviewed: DianReviewed = {},
   fileName?: string,
 ): string {
-  const rows = buildDianCrossRows(dian, ledger, result, notes);
+  const rows = buildDianCrossRows(dian, ledger, result, notes, reviewed);
   const wb = XLSX.utils.book_new();
 
   /* --- Hoja 1: cruce --- */
@@ -476,8 +481,8 @@ export function exportDianCross(
   ws2['!cols'] = [18, 30, 12, 18, 20, 16].map((wch) => ({ wch }));
   XLSX.utils.book_append_sheet(wb, ws2, 'Resumen');
 
-  /* --- Hoja 3: observaciones escritas por el usuario --- */
-  const noted = buildDianNoteRows(dian, ledger, result, notes);
+  /* --- Hoja 3: observaciones y marcas de revisado del usuario --- */
+  const noted = buildDianNoteRows(dian, ledger, applyReviewed(dian, ledger, result, reviewed), notes);
   if (noted.length) {
     const ws3 = XLSX.utils.json_to_sheet(noted, { cellDates: true });
     for (let r = 1; r <= noted.length; r++) {

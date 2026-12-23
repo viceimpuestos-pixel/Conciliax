@@ -5,6 +5,7 @@ import { detectMapping } from '../src/core/parsing/columnMap';
 import { buildDianDataset, buildLedgerDataset } from '../src/core/parsing/buildDataset';
 import { DEFAULT_DIAN_CONFIG, reconcileDian } from '../src/core/reconciliation/dianEngine';
 import { dianNoteKey, ledgerNoteKey } from '../src/core/reconciliation/dianNotes';
+import { applyReviewed, reviewKeys } from '../src/core/reconciliation/dianReviewed';
 import { buildDianCrossRows, buildDianNoteRows } from '../src/core/export/dianExcel';
 
 const sheet = (headers: string[], rows: unknown[][]): RawSheet =>
@@ -57,6 +58,43 @@ describe('observaciones DIAN', () => {
   });
 });
 
+describe('marca de revisado', () => {
+  const setup = (total: number) => {
+    const dian = dianOf([[...F880.slice(0, 6), total, 190000, 'Validado'], F901]);
+    const aux = ledger();
+    return { dian, aux, result: reconcileDian({ dian, ledger: aux, config: DEFAULT_DIAN_CONFIG }) };
+  };
+
+  it('saca la factura de los pendientes y conserva en el Excel el estado anterior', () => {
+    const { dian, aux, result } = setup(1190000);
+    const reviewed = Object.fromEntries(reviewKeys({ dian: dian[1] }, dian, aux, result).map((k) => [k, 'x']));
+    const shown = applyReviewed(dian, aux, result, reviewed);
+    expect(shown.dianStatus.get(dian[1].id)).toBe('REVISADO');
+    expect(shown.dianStatus.get(dian[0].id)).toBe('CONCILIADO');
+    expect(result.dianStatus.get(dian[1].id)).toBe('NO_CONCILIADO');
+    const row = buildDianCrossRows(dian, aux, result, {}, reviewed).find((r) => r.dianDoc === 'FE 901')!;
+    expect(row.observacion).toBe('Revisado');
+    expect(row.detalle).toMatch(/antes de revisar: No conciliado/);
+    expect(buildDianNoteRows(dian, aux, shown, {}).map((r) => r.Estado)).toEqual(['Revisado']);
+  });
+
+  it('una factura con diferencia y su registro contable se marcan juntos, desde cualquiera de los dos', () => {
+    const { dian, aux, result } = setup(1500000);
+    expect(result.dianStatus.get(dian[0].id)).toBe('DIF_VALOR');
+    const matched = aux.find((l) => result.byLedger.has(l.id))!;
+    const a = reviewKeys({ dian: dian[0] }, dian, aux, result);
+    const b = reviewKeys({ ledger: matched }, dian, aux, result);
+    expect(a).toContain(ledgerNoteKey(matched));
+    expect([...a].sort()).toEqual([...b].sort());
+  });
+
+  it('no afecta un documento ya conciliado', () => {
+    const { dian, aux, result } = setup(1190000);
+    const shown = applyReviewed(dian, aux, result, { [dianNoteKey(dian[0])]: 'x' });
+    expect(shown.dianStatus.get(dian[0].id)).toBe('CONCILIADO');
+  });
+});
+
 describe('guardado de observaciones', () => {
   let saved: Record<string, string>;
   beforeEach(() => {
@@ -69,10 +107,13 @@ describe('guardado de observaciones', () => {
   it('se conservan al volver a abrir la aplicación y se pueden borrar', async () => {
     const first = (await import('../src/state/store')).useStore;
     first.getState().setDianNote('k', '  Factura rechazada ');
+    first.getState().setDianReviewed(['k', 'z'], true);
+    first.getState().setDianReviewed(['z'], false);
     first.getState().clearDian();
     vi.resetModules();
     const second = (await import('../src/state/store')).useStore;
     expect(second.getState().dianNotes).toEqual({ k: 'Factura rechazada' });
+    expect(Object.keys(second.getState().dianReviewed)).toEqual(['k']);
     second.getState().setDianNote('k', ' ');
     expect(second.getState().dianNotes).toEqual({});
   });
