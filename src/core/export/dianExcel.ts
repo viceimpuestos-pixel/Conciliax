@@ -51,6 +51,7 @@ function observation(status: string, m: DianMatch | undefined): string {
 /** Filas del reporte cruzado (también se usan en pruebas). */
 export function buildDianCrossRows(dian: DianTx[], ledger: LedgerTx[], result: DianReconciliationResult): DianCrossRow[] {
   const ledgerById = new Map(ledger.map((l) => [l.id, l]));
+  const dianById = new Map(dian.map((d) => [d.id, d]));
   const rows: DianCrossRow[] = [];
   // Período que cubre el reporte DIAN: un registro contable fuera de ese rango
   // no puede estar en el reporte (hay que descargar el período correcto).
@@ -156,6 +157,19 @@ export function buildDianCrossRows(dian: DianTx[], ledger: LedgerTx[], result: D
       );
     }
     if (status === 'NO_VALIDO') detail.push('Documento ' + (d.statusRaw || 'no válido') + ' ante la DIAN');
+    const pairId = result.creditNoteOf?.get(d.id);
+    const pair = pairId ? dianById.get(pairId) : undefined;
+    if (pair) {
+      const pairName = (pair.prefix ? pair.prefix + ' ' : '') + pair.number;
+      if (status === 'ANULADO_NC') {
+        detail.push(
+          (kind === 'NOTA_CREDITO' ? 'Anula la factura ' : 'Anulada por la nota crédito ') + pairName +
+            ' del mismo valor; ninguna de las dos está en la contabilidad, así que no requieren registro',
+        );
+      } else {
+        detail.push(kind === 'NOTA_CREDITO' ? 'Nota crédito de la factura ' + pairName : 'Tiene la nota crédito ' + pairName + ' por el mismo valor');
+      }
+    }
     if (m && m.daysDiff !== null && Math.abs(m.daysDiff) > 0) detail.push(Math.abs(m.daysDiff) + ' día(s) entre la emisión y el registro');
 
     rows.push({

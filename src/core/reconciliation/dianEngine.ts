@@ -31,7 +31,7 @@ import { EMPTY_DIAN_OVERRIDES } from '../types';
 import { duplicateIds } from './engine';
 import { daysBetween } from '../normalize/dates';
 import { calcDV, nitEquals } from '../normalize/nit';
-import { nameSimilarity, normalizeRef, refMatches } from '../normalize/text';
+import { nameSimilarity, normalizeRef, normalizeText, refMatches } from '../normalize/text';
 import { explainTaxes, isPaymentLine, isSettlementLine, isTaxLine, voucherTaxes } from './dianTaxes';
 import { dianDocKind, kindsCompatible, ledgerDocKind } from './dianDocKind';
 import type { DianWithholding } from '../types';
@@ -188,10 +188,53 @@ export interface DianPairContext {
    * total, así que se compara contra la suma.
    */
   group?: LedgerTx[];
+  /**
+   * Para una nota crédito: la factura DIAN del mismo tercero y valor que
+   * anula. El auxiliar suele registrar la nota crédito con el número de esa
+   * factura ("PAGO FEV 163"), no con el de la nota.
+   */
+  annuls?: DianTx;
 }
 
 const round2 = (x: number) => Math.round(x * 100) / 100;
 const hasAccount = (l: LedgerTx) => String(l.accountCode ?? '').replace(/\D/g, '') !== '';
+
+const alnum = (x: unknown) => String(x ?? '').toUpperCase().replace(/[^A-Z0-9]/g, '');
+/**
+ * El auxiliar a veces corta el número de factura y deja sólo el prefijo
+ * ("10FT-" para la factura 10FT 142337124 de Makro).
+ */
+export function truncatedToPrefix(doc: DianTx, l: LedgerTx): boolean {
+  const p = alnum(doc.prefix);
+  return p.length >= 2 && alnum(l.invoiceNumber) === p && alnum(doc.number) !== p;
+}
+
+/**
+ * "SE APLICA NOTA CREDITO No. 2- 2438" para la nota NC22438: el número viene
+ * partido con espacios o guiones. Sólo se acepta en líneas que dicen "nota
+ * crédito" y con al menos 4 dígitos.
+ */
+function ncNumberInDescription(doc: DianTx, l: LedgerTx): boolean {
+  if (dianDocKind(doc) !== 'NOTA_CREDITO') return false;
+  const desc = normalizeText(l.description);
+  if (!/NOTA\s*CREDITO|\bN\.?\s?C\b/.test(desc)) return false;
+  const num = String(doc.number ?? '').replace(/\D/g, '').replace(/^0+/, '');
+  if (num.length < 4) return false;
+  // Sólo se juntan los dígitos separados por espacio o guion (no por letras).
+  return (desc.match(/\d[\d\s.-]*\d|\d/g) ?? []).some((x) => x.replace(/\D/g, '').includes(num));
+}
+
+/** ¿La línea contable lleva el número de la factura (prefijo + número, o el número en el campo de factura)? */
+function refersTo(inv: DianTx, l: LedgerTx): boolean {
+  const key = inv.documentKey;
+  const num = normalizeRef(inv.number);
+  const invRef = normalizeRef(l.invoiceNumber);
+  if (invRef && (invRef === key || invRef === num)) return true;
+  if (key.length >= 4 && /\d/.test(key)) {
+    for (const x of [l.invoiceNumber, l.documentNumber, l.description]) if (normalizeRef(x).includes(key)) return true;
+  }
+  return false;
+}
 
 function buildExplanation(reasons: DianMatchReason[]): string {
   const positives = reasons.filter((r) => r.points > 0).sort((a, b) => b.points - a.points);
@@ -267,6 +310,21 @@ export function scoreDianPair(doc: DianTx, ledger: LedgerTx, cfg: DianConfig, ct
     add('DOCUMENTO_DESC', 'Número de factura completo en la descripción contable (' + (doc.prefix ? doc.prefix + ' ' : '') + doc.number + ')', w.document);
   } else if (numberOnly.length >= 3 && refMatches(numberOnly, ledger.description)) {
     add('DOCUMENTO_DESC', 'Número de documento hallado en la descripción contable', w.document * 0.6);
+  } else if (ncNumberInDescription(doc, ledger)) {
+    add('DOCUMENTO_DESC', 'Número de la nota crédito en la descripción contable (' + ledger.description.trim() + ')', w.document * 0.85);
+  } else if (truncatedToPrefix(doc, ledger)) {
+    add(
+      'DOCUMENTO_PREFIJO',
+      'El auxiliar trae el número de factura cortado: sólo el prefijo (' + doc.prefix + ')',
+      w.document * 0.5,
+    );
+  } else if (ctx.annuls && refersTo(ctx.annuls, ledger)) {
+    const inv = ctx.annuls;
+    add(
+      'DOCUMENTO_NC',
+      'Nota crédito que anula la factura ' + (inv.prefix ? inv.prefix + ' ' : '') + inv.number + ' (mismo valor), registrada con el número de esa factura',
+      w.document,
+    );
   } else {
     reasons.push({ code: 'DOCUMENTO_DIFERENTE', label: 'Número de documento no coincide', points: 0 });
   }
@@ -337,6 +395,10 @@ export function scoreDianPair(doc: DianTx, ledger: LedgerTx, cfg: DianConfig, ct
       label:
         (multi ? what + ': d' : 'D') + 'iferencia de valor de ' + money(absDiff) +
         (comparedTo === 'BASE' ? ' frente a la base sin IVA' : '') +
+        (comparedTo === 'BASE' && ledgerAbs > base && ledgerAbs < doc.amount
+          ? ' (conceptos ' + money(ledgerAbs) + ' + IVA ' + money(round2(doc.amount - ledgerAbs)) + ' = total de la factura ' + money(doc.amount) +
+            ', pero la factura trae IVA ' + money(doc.tax) + ': ' + money(round2(ledgerAbs - base)) + ' del IVA quedó en el gasto o hay otra tarifa)'
+          : '') +
         (tax.withholdings.length ? ' después de ' + whLabel : ''),
       points: 0,
     });
@@ -358,7 +420,10 @@ export function scoreDianPair(doc: DianTx, ledger: LedgerTx, cfg: DianConfig, ct
   }
 
   // IVA: el del comprobante contable (2408) contra el de la factura electrónica.
-  const ivaMismatch = tax.ledgerIva !== null && doc.tax > 0 && Math.abs(tax.ledgerIva - doc.tax) > 1;
+  // La DIAN trae el IVA con centavos y la contabilidad lo redondea por línea:
+  // con el número de factura coincidente se aceptan hasta 10 pesos (igual que
+  // en el valor).
+  const ivaMismatch = tax.ledgerIva !== null && doc.tax > 0 && Math.abs(tax.ledgerIva - doc.tax) > (docMatched ? 10 : 1);
   if (ivaMismatch) {
     reasons.push({
       code: 'IVA_DIFERENTE',
@@ -368,7 +433,16 @@ export function scoreDianPair(doc: DianTx, ledger: LedgerTx, cfg: DianConfig, ct
       points: 0,
     });
   } else if (tax.ledgerIva !== null && doc.tax > 0) {
-    reasons.push({ code: 'IVA_OK', label: 'IVA contabilizado igual al de la factura (' + doc.tax.toLocaleString('es-CO') + ')', points: 0 });
+    const ivaRound = Math.round(Math.abs((tax.ledgerIva ?? 0) - doc.tax) * 100) / 100;
+    reasons.push({
+      code: 'IVA_OK',
+      label:
+        ivaRound > 0.01
+          ? 'IVA contabilizado ' + (tax.ledgerIva ?? 0).toLocaleString('es-CO') + ' = IVA de la factura ' + doc.tax.toLocaleString('es-CO') +
+            ' (diferencia por redondeo: ' + ivaRound.toLocaleString('es-CO') + ')'
+          : 'IVA contabilizado igual al de la factura (' + doc.tax.toLocaleString('es-CO') + ')',
+      points: 0,
+    });
   }
 
   // 4. Fecha --------------------------------------------------------------
@@ -547,6 +621,16 @@ export function reconcileDian(input: DianReconcileInput): DianReconciliationResu
     } else {
       const docRef = normalizeRef(l.documentNumber);
       if (docRef && keys.includes(docRef)) return true;
+      // Comprobante de venta "tipo-número-prefijo" (FV-61488-CGF) de la
+      // factura CGF 61488: las líneas de ingreso no traen número de factura,
+      // sólo el comprobante. Cuenta si trae el número y el prefijo como
+      // partes separadas (61488 no casa con 614880 ni con otro prefijo).
+      const prefix = normalizeRef(d.prefix);
+      const num = normalizeRef(d.number);
+      if (prefix && num && num.length >= 3) {
+        const parts = String(l.documentNumber ?? '').split(/[^A-Za-z0-9]+/).map((x) => normalizeRef(x));
+        if (parts.includes(num) && parts.includes(prefix)) return true;
+      }
     }
     if (d.documentKey.length < 4 || !/\d/.test(d.documentKey)) return false;
     const tokens = String(l.description ?? '').split(/[^A-Za-z0-9-]+/).map((x) => normalizeRef(x));
@@ -577,8 +661,37 @@ export function reconcileDian(input: DianReconcileInput): DianReconciliationResu
       if (arr) arr.push(l);
       else parts.set(key, [l]);
     }
-    return [...parts.values()].filter((g) => g.length > 1).map((g) => [...g].sort((a, b) => a.rowIndex - b.rowIndex));
+    // Comprobante sin número de factura (o con el número cortado): las
+    // líneas de concepto del mismo comprobante y tercero son la factura. Ej.
+    // NC-50471-0 con silla 460.000 + celulares 1.120.000 + aire 2.350.000 =
+    // factura ECGC 14985 por 3.930.000. Sin número que lo confirme, el grupo
+    // sólo se usa si su suma cuadra con el valor de la factura (o si trae el
+    // prefijo de la factura).
+    for (const l of cands) {
+      if (exactDoc(d, l) || isSettlementLine(l) || isTaxLine(l) || isPaymentLine(l)) continue;
+      if (normalizeRef(l.invoiceNumber) && !truncatedToPrefix(d, l)) continue;
+      if (d.nit && (!l.thirdPartyId || !nitEquals(d.nit, l.thirdPartyId))) continue;
+      const vk = voucherKey(l);
+      if (!vk) continue;
+      const key = 'V' + vk;
+      const arr = parts.get(key);
+      if (arr) arr.push(l);
+      else parts.set(key, [l]);
+    }
+    return [...parts.entries()]
+      .filter(([, g]) => g.length > 1)
+      .map(([k, g]) => {
+        const sorted = [...g].sort((a, b) => a.rowIndex - b.rowIndex);
+        if (k.startsWith('V')) voucherGroups.add(sorted);
+        return sorted;
+      });
   };
+  const voucherGroups = new WeakSet<LedgerTx[]>();
+  /** ¿El grupo por comprobante (sin número de factura) es aceptable para esta factura? */
+  const voucherGroupOk = (d: DianTx, g: LedgerTx[], gs: DianPairScore): boolean =>
+    !voucherGroups.has(g) ||
+    g.some((l) => truncatedToPrefix(d, l)) ||
+    gs.reasons.some((r) => r.points > 0 && (r.code === 'VALOR_EXACTO' || r.code === 'VALOR_APROX' || r.code === 'VALOR_NETO_RETENCIONES'));
 
   /** Si la línea es un concepto de una factura con varios, el par con todos. */
   const withGroup = (d: DianTx, l: LedgerTx, single: DianPairScore): DianPairScore => {
@@ -586,7 +699,7 @@ export function reconcileDian(input: DianReconcileInput): DianReconciliationResu
     const g = groupsFor(d, cands).find((x) => x.some((y) => y.id === l.id));
     if (!g) return single;
     const gs = scoreDianPair(d, g[0], cfg, { voucher: voucherOf(g[0]), group: g });
-    return gs.viable && Math.abs(gs.amountDiff) + 0.01 < Math.abs(single.amountDiff) ? gs : single;
+    return gs.viable && voucherGroupOk(d, g, gs) && Math.abs(gs.amountDiff) + 0.01 < Math.abs(single.amountDiff) ? gs : single;
   };
 
   /* --- 1. Documentos no válidos ante la DIAN: no requieren soporte --- */
@@ -595,21 +708,67 @@ export function reconcileDian(input: DianReconcileInput): DianReconciliationResu
     if (!VALID_STATUSES.includes(d.status)) notValid.add(d.id);
   }
 
-  /* --- 2. Vínculos manuales ------------------------------------------ */
-  for (const link of ov.manualLinks) {
-    const d = dianById.get(link.dianId);
-    const l = ledgerById.get(link.ledgerId);
-    if (!d || !l) continue;
-    if (takenDian.has(d.id) || takenLedger.has(l.id)) continue;
-    if (ignoredDian.has(d.id) || ignoredLedger.has(l.id)) continue;
+  /* --- 1b. Notas crédito que anulan una factura ------------------------ */
+  // Una nota crédito por el mismo valor de una factura del mismo tercero,
+  // emitida después (hasta 120 días), la anula. Sirve para dos cosas: el
+  // auxiliar suele registrar la nota con el número de la factura ("PAGO FEV
+  // 163"), y si ninguna de las dos está en la contabilidad se compensan.
+  const annulsOf = new Map<string, DianTx>();
+  {
+    const usedInv = new Set<string>();
+    const ncs = dian.filter((d) => !notValid.has(d.id) && dianDocKind(d) === 'NOTA_CREDITO' && d.amount > 0);
+    for (const nc of ncs) {
+      let best: DianTx | undefined;
+      let bestDays = Infinity;
+      for (const inv of dian) {
+        if (usedInv.has(inv.id) || notValid.has(inv.id) || dianDocKind(inv) !== 'FACTURA') continue;
+        if (!nc.nit || !inv.nit || !nitEquals(nc.nit, inv.nit)) continue;
+        if (Math.abs(inv.amount - nc.amount) > 1) continue;
+        const days = daysBetween(inv.issueDate, nc.issueDate);
+        // La nota es posterior a la factura (o del mismo día, con 5 de margen).
+        const after = days === null ? 0 : -days;
+        if (days !== null && (after < -5 || after > 120)) continue;
+        if (Math.abs(after) < bestDays) {
+          best = inv;
+          bestDays = Math.abs(after);
+        }
+      }
+      if (best) {
+        usedInv.add(best.id);
+        annulsOf.set(nc.id, best);
+      }
+    }
+  }
+  const ctxFor = (d: DianTx, l: LedgerTx): DianPairContext => ({ ...ctxOf(l), annuls: annulsOf.get(d.id) });
 
-    const s = withGroup(d, l, scoreDianPair(d, l, cfg, ctxOf(l)));
+  /* --- 2. Vínculos manuales ------------------------------------------ */
+  // Varios vínculos al mismo documento = los conceptos de una factura que el
+  // usuario eligió juntos: se cruzan como un grupo y se compara la suma.
+  const manualByDian = new Map<string, LedgerTx[]>();
+  for (const link of ov.manualLinks) {
+    const l = ledgerById.get(link.ledgerId);
+    if (!l || !dianById.has(link.dianId)) continue;
+    const arr = manualByDian.get(link.dianId);
+    if (arr) arr.push(l);
+    else manualByDian.set(link.dianId, [l]);
+  }
+  for (const [dianId, picked] of manualByDian) {
+    const d = dianById.get(dianId)!;
+    if (takenDian.has(d.id) || ignoredDian.has(d.id)) continue;
+    const lines = picked.filter((x) => !takenLedger.has(x.id) && !ignoredLedger.has(x.id)).sort((a, b) => a.rowIndex - b.rowIndex);
+    if (!lines.length) continue;
+    const l = lines[0];
+
+    const s =
+      lines.length > 1
+        ? scoreDianPair(d, l, cfg, { ...ctxFor(d, l), group: lines })
+        : withGroup(d, l, scoreDianPair(d, l, cfg, ctxFor(d, l)));
     pushMatch({
       id: 'MD' + (matches.length + 1),
       dianId: d.id,
       ledgerId: l.id,
-      ledgerIds: s.ledgerIds.length ? s.ledgerIds : [l.id],
-      ledgerAmount: s.ledgerAmount,
+      ledgerIds: s.ledgerIds.length ? s.ledgerIds : lines.map((x) => x.id),
+      ledgerAmount: s.ledgerIds.length ? s.ledgerAmount : Math.abs(round2(lines.reduce((a, x) => a + x.amount, 0))),
       comparedTo: s.comparedTo,
       score: 100,
       status: 'CONCILIADO',
@@ -633,7 +792,7 @@ export function reconcileDian(input: DianReconcileInput): DianReconciliationResu
     if (takenDian.has(dianId) || takenLedger.has(ledgerId)) continue;
     if (ignoredDian.has(dianId) || ignoredLedger.has(ledgerId)) continue;
 
-    const s = withGroup(d, l, scoreDianPair(d, l, cfg, ctxOf(l)));
+    const s = withGroup(d, l, scoreDianPair(d, l, cfg, ctxFor(d, l)));
     pushMatch({
       id: 'MD' + (matches.length + 1),
       dianId,
@@ -720,7 +879,7 @@ export function reconcileDian(input: DianReconcileInput): DianReconciliationResu
       // proveedor sí va por el débito de la cuenta por pagar).
       if (isPaymentLine(l) && (dianDocKind(d) !== 'NOTA_CREDITO' || /^(PAGO|ABONO|CANCELA)/i.test(l.description.trim()))) continue;
 
-      const s = scoreDianPair(d, l, cfg, ctxOf(l));
+      const s = scoreDianPair(d, l, cfg, ctxFor(d, l));
       if (!s.viable || s.score <= 0) continue;
       scored.push({ dianIdx, ledgerIdx, s });
     }
@@ -731,9 +890,10 @@ export function reconcileDian(input: DianReconcileInput): DianReconciliationResu
     // cobrar/pagar ya cuadra sola, se queda ella como línea principal).
     const isDocMatch = (x: DianPairScore) => x.reasons.some((r) => r.points > 0 && r.code.startsWith('DOCUMENTO'));
     const bestDocDiff = Math.min(Infinity, ...scored.filter((p) => isDocMatch(p.s)).map((p) => Math.abs(p.s.amountDiff)));
-    for (const g of groupsFor(d, scored.map((p) => ledger[p.ledgerIdx]))) {
+    const groupCands = [...candidateIdx].map((i) => ledger[i]).filter((l) => usableFor(d, l));
+    for (const g of groupsFor(d, groupCands)) {
       const gs = scoreDianPair(d, g[0], cfg, { voucher: voucherOf(g[0]), group: g });
-      if (!gs.viable || gs.score <= 0) continue;
+      if (!gs.viable || gs.score <= 0 || !voucherGroupOk(d, g, gs)) continue;
       if (Math.abs(gs.amountDiff) + 0.01 >= bestDocDiff) continue;
       scored.push({ dianIdx, ledgerIdx: ledgerIdxById.get(g[0].id)!, s: gs, group: g.map((l) => ledgerIdxById.get(l.id)!) });
     }
@@ -881,6 +1041,20 @@ export function reconcileDian(input: DianReconcileInput): DianReconciliationResu
   const unmatchedDian: string[] = [];
   const unmatchedLedger: string[] = [];
 
+  // Factura y nota crédito que la anula, ninguna de las dos en la
+  // contabilidad: se compensan y no requieren registro.
+  const creditNoteOf = new Map<string, string>();
+  for (const [ncId, inv] of annulsOf) {
+    creditNoteOf.set(ncId, inv.id);
+    creditNoteOf.set(inv.id, ncId);
+  }
+  const offset = new Set<string>();
+  for (const [ncId, inv] of annulsOf) {
+    if (byDian.has(ncId) || byDian.has(inv.id) || ignoredDian.has(ncId) || ignoredDian.has(inv.id)) continue;
+    offset.add(ncId);
+    offset.add(inv.id);
+  }
+
   for (const d of dian) {
     if (ignoredDian.has(d.id)) {
       dianStatus.set(d.id, 'IGNORADO');
@@ -888,6 +1062,10 @@ export function reconcileDian(input: DianReconcileInput): DianReconciliationResu
     }
     if (notValid.has(d.id)) {
       dianStatus.set(d.id, 'NO_VALIDO');
+      continue;
+    }
+    if (offset.has(d.id)) {
+      dianStatus.set(d.id, 'ANULADO_NC');
       continue;
     }
     const m = byDian.get(d.id);
@@ -943,6 +1121,7 @@ export function reconcileDian(input: DianReconcileInput): DianReconciliationResu
     ledgerStatus,
     ledgerDocLink,
     ledgerCoverage,
+    creditNoteOf,
     unmatchedDian,
     unmatchedLedger,
     ignoredDian,

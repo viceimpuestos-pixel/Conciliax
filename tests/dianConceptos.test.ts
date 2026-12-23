@@ -167,4 +167,109 @@ describe('factura con varios conceptos en el auxiliar', () => {
     expect(m.ledgerIds).toHaveLength(2);
     expect(m.amountDiff).toBe(0);
   });
+  it('comprobante de venta FV-61488-CGF: los ingresos sin número de factura se agrupan con la factura CGF 61488', () => {
+    // Así llegan las ventas en el auxiliar real: el número de factura sólo va
+    // en la cuenta por cobrar; los ingresos llevan el comprobante tipo-número-prefijo.
+    const H = ['FECHA', 'CUENTA', 'NIT TERCERO', 'NOMBRE TERCERO', 'DOCUMENTO', 'NUMERO FACTURA', 'DESCRIPCION', 'DEBITO', 'CREDITO'];
+    const r = run(
+      [
+        ['Factura electrónica', '900111222', 'CLIENTE UNO SAS', 'CGF', '61488', '05/10/2026', 595000, 95000],
+        ['Factura electrónica', '900111222', 'CLIENTE UNO SAS', 'CGF', '614880', '05/10/2026', 238000, 38000],
+      ],
+      [
+        ['05/10/2026', '41709510', '900111222', 'CLIENTE UNO SAS', 'FV-61488-CGF', '', 'COMISION IMPORTACION', 0, 400000],
+        ['05/10/2026', '41709510', '900111222', 'CLIENTE UNO SAS', 'FV-61488-CGF', '', 'GASTOS OPERACIONALES', 0, 60000],
+        ['05/10/2026', '41709510', '900111222', 'CLIENTE UNO SAS', 'FV-61488-CGF', '', 'ELABORACION DECLARACION', 0, 40000],
+        ['05/10/2026', '41709510', '900111222', 'CLIENTE UNO SAS', 'FV-614880-CGF', '', 'COMISION IMPORTACION', 0, 150000],
+        ['05/10/2026', '41709510', '900111222', 'CLIENTE UNO SAS', 'FV-614880-CGF', '', 'GASTOS OPERACIONALES', 0, 50000],
+      ],
+      H,
+    );
+    expect(r.status('61488')).toBe('CONCILIADO');
+    expect(r.match('61488')!.ledgerIds).toHaveLength(3);
+    expect(r.match('61488')!.ledgerAmount).toBe(500000);
+    expect(r.match('61488')!.comparedTo).toBe('BASE');
+    expect(r.status('614880')).toBe('CONCILIADO');
+    expect(r.match('614880')!.ledgerAmount).toBe(200000);
+  });
+  it('comprobante sin número de factura: agrupa sus líneas si la suma cuadra con la factura', () => {
+    const H = ['FECHA', 'CUENTA', 'NIT TERCERO', 'NOMBRE TERCERO', 'DOCUMENTO', 'NUMERO FACTURA', 'DESCRIPCION', 'DEBITO', 'CREDITO'];
+    const r = run(
+      [['Factura electrónica', '806015647', 'TECNOLOGIA UNO SAS', 'ECGC', '14985', '12/12/2026', 3930000, 448655.46]],
+      [
+        ['14/12/2026', '15241001', '806015647', 'TECNOLOGIA UNO SAS', 'NC-50471-0', '', 'SILLA DE OFICINA', 460000, 0],
+        ['14/12/2026', '15241003', '806015647', 'TECNOLOGIA UNO SAS', 'NC-50471-0', '', 'COMPRA DE DOS CELULARES', 1120000, 0],
+        ['14/12/2026', '15442003', '806015647', 'TECNOLOGIA UNO SAS', 'NC-50471-0', '', 'AIRE ACONDICIONADO', 2350000, 0],
+        ['14/12/2026', '15241003', '806015647', 'TECNOLOGIA UNO SAS', 'NC-50480-0', '', 'OTRA COMPRA', 99000, 0],
+      ],
+      H,
+    );
+    const m = r.match('14985')!;
+    expect(m.ledgerIds).toHaveLength(3);
+    expect(m.ledgerAmount).toBe(3930000);
+    expect(m.amountDiff).toBe(0);
+    // Sin número de factura que lo confirme, queda para revisión, no como diferencia.
+    expect(['CONCILIADO', 'PROBABLE', 'REVISION']).toContain(r.status('14985'));
+  });
+
+  it('comprobante cuya suma no cuadra y no trae número: no se agrupa', () => {
+    const H = ['FECHA', 'CUENTA', 'NIT TERCERO', 'NOMBRE TERCERO', 'DOCUMENTO', 'NUMERO FACTURA', 'DESCRIPCION', 'DEBITO', 'CREDITO'];
+    const r = run(
+      [['Factura electrónica', '806015647', 'TECNOLOGIA UNO SAS', 'ECGC', '14986', '12/12/2026', 5000000, 0]],
+      [
+        ['14/12/2026', '15241001', '806015647', 'TECNOLOGIA UNO SAS', 'NC-50471-0', '', 'SILLA', 460000, 0],
+        ['14/12/2026', '15241003', '806015647', 'TECNOLOGIA UNO SAS', 'NC-50471-0', '', 'CELULARES', 1120000, 0],
+      ],
+      H,
+    );
+    expect((r.match('14986')?.ledgerIds ?? []).length).toBeLessThan(2);
+  });
+
+  it('número de factura cortado al prefijo ("10FT-"): agrupa el comprobante y explica la diferencia', () => {
+    const H = ['FECHA', 'CUENTA', 'NIT TERCERO', 'NOMBRE TERCERO', 'DOCUMENTO', 'NUMERO FACTURA', 'DESCRIPCION', 'DEBITO', 'CREDITO'];
+    const r = run(
+      [['Factura electrónica', '900059238', 'SUPERMERCADO SAS', '10FT', '142337124', '04/12/2026', 2832724, 313201.77]],
+      [
+        ['09/12/2026', '51952501', '900059238', 'SUPERMERCADO SAS', 'FC-354596-0', '10FT-', 'ELEMENTOS DE ASEO', 1405662, 0],
+        ['09/12/2026', '51952502', '900059238', 'SUPERMERCADO SAS', 'FC-354596-0', '10FT-', 'ELEMENTOS DE CAFETERIA', 1159986, 0],
+      ],
+      H,
+    );
+    const m = r.match('142337124')!;
+    expect(m.ledgerIds).toHaveLength(2);
+    expect(m.ledgerAmount).toBe(2565648);
+    expect(r.status('142337124')).toBe('DIF_VALOR');
+    expect(m.reasons.some((x) => x.code === 'DOCUMENTO_PREFIJO')).toBe(true);
+    expect(m.reasons.map((x) => x.label).join(' ')).toContain('del IVA quedó en el gasto');
+  });
+  it('vínculo manual de varios registros: se suman como una sola factura', () => {
+    const ds = sheet(DIAN_H, [['Factura electrónica', '900111222', 'CLIENTE UNO SAS', 'ZZ', '777', '01/10/2026', 1190000, 190000]]);
+    const ls = sheet(LEDGER_H, [
+      ['03/10/2026', '51952501', '900111222', 'CLIENTE UNO SAS', 'X-1', 'ASEO', 700000, 0],
+      ['03/10/2026', '51952502', '900111222', 'CLIENTE UNO SAS', 'X-2', 'CAFETERIA', 300000, 0],
+      ['03/10/2026', '51952502', '900111222', 'CLIENTE UNO SAS', 'X-3', 'OTRA', 55000, 0],
+    ]);
+    const dian = buildDianDataset(ds, detectMapping(ds, 'dian').mapping);
+    const ledger = buildLedgerDataset(ls, detectMapping(ls, 'ledger').mapping, { ledgerSign: 'credito-ingreso' });
+    const result = reconcileDian({
+      dian: dian.rows,
+      ledger: ledger.rows,
+      config: DEFAULT_DIAN_CONFIG,
+      overrides: {
+        ...EMPTY_DIAN_OVERRIDES,
+        manualLinks: [
+          { dianId: dian.rows[0].id, ledgerId: ledger.rows[0].id },
+          { dianId: dian.rows[0].id, ledgerId: ledger.rows[1].id },
+        ],
+      },
+    });
+    const m = result.byDian.get(dian.rows[0].id)!;
+    expect(m.origin).toBe('manual');
+    expect(m.ledgerIds).toEqual([ledger.rows[0].id, ledger.rows[1].id]);
+    expect(m.ledgerAmount).toBe(1000000);
+    expect(m.amountDiff).toBe(0);
+    expect(result.ledgerStatus.get(ledger.rows[0].id)).toBe('CONCILIADO');
+    expect(result.ledgerStatus.get(ledger.rows[1].id)).toBe('CONCILIADO');
+    expect(result.ledgerStatus.get(ledger.rows[2].id)).not.toBe('CONCILIADO');
+  });
 });

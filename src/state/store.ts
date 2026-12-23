@@ -213,7 +213,8 @@ interface AppState {
 
   acceptDianMatch: (dianId: string, ledgerId: string) => void;
   rejectDianMatch: (dianId: string, ledgerId: string) => void;
-  linkDianManual: (dianId: string, ledgerId: string) => void;
+  /** Vincula a mano uno o varios registros contables (los conceptos de una factura) a un documento DIAN. */
+  linkDianManual: (dianId: string, ledgerIds: string | string[]) => void;
   unlinkDian: (dianId: string) => void;
   toggleIgnoreDian: (kind: 'dian' | 'ledger', id: string) => void;
   setDianNote: (id: string, note: string) => void;
@@ -855,28 +856,38 @@ export const useStore = create<AppState>((set, get) => ({
   rejectDianMatch(dianId, ledgerId) {
     const ov = get().dianOverrides;
     const key = dianPairKey(dianId, ledgerId);
+    // Si el cruce era de varias líneas (conceptos de la factura), se rechazan todas.
+    const current = get().dianResult?.byDian.get(dianId);
+    const ids = current && current.ledgerId === ledgerId ? current.ledgerIds ?? [ledgerId] : [ledgerId];
+    const keys = ids.map((id) => dianPairKey(dianId, id));
     set({
       dianOverrides: {
         ...ov,
         accepted: ov.accepted.filter((k) => k !== key),
         manualLinks: ov.manualLinks.filter((l) => l.dianId !== dianId),
-        rejected: ov.rejected.includes(key) ? ov.rejected : [...ov.rejected, key],
+        rejected: [...new Set([...ov.rejected, ...keys])],
       },
     });
     get().log('Coincidencia DIAN rechazada', dianId + ' ↔ ' + ledgerId, [dianId, ledgerId]);
     void get().runDian();
   },
 
-  linkDianManual(dianId, ledgerId) {
+  linkDianManual(dianId, ledgerIds) {
+    const ids = [...new Set(Array.isArray(ledgerIds) ? ledgerIds : [ledgerIds])];
+    if (!ids.length) return;
     const ov = get().dianOverrides;
+    const keys = new Set(ids.map((id) => dianPairKey(dianId, id)));
     set({
       dianOverrides: {
         ...ov,
-        manualLinks: [...ov.manualLinks.filter((l) => l.dianId !== dianId && l.ledgerId !== ledgerId), { dianId, ledgerId }],
-        rejected: ov.rejected.filter((k) => k !== dianPairKey(dianId, ledgerId)),
+        manualLinks: [
+          ...ov.manualLinks.filter((l) => l.dianId !== dianId && !ids.includes(l.ledgerId)),
+          ...ids.map((ledgerId) => ({ dianId, ledgerId })),
+        ],
+        rejected: ov.rejected.filter((k) => !keys.has(k)),
       },
     });
-    get().log('Vinculación manual DIAN', dianId + ' ↔ ' + ledgerId, [dianId, ledgerId]);
+    get().log('Vinculación manual DIAN', dianId + ' ↔ ' + ids.join(' + '), [dianId, ...ids]);
     void get().runDian();
   },
 
@@ -889,8 +900,9 @@ export const useStore = create<AppState>((set, get) => ({
       manualLinks: ov.manualLinks.filter((l) => l.dianId !== dianId),
     };
     if (current) {
-      const key = dianPairKey(dianId, current.ledgerId);
-      next.rejected = next.rejected.includes(key) ? next.rejected : [...next.rejected, key];
+      // Una factura con varios conceptos se desvincula de todas sus líneas.
+      const keys = (current.ledgerIds ?? [current.ledgerId]).map((id) => dianPairKey(dianId, id));
+      next.rejected = [...new Set([...next.rejected, ...keys])];
     }
     set({ dianOverrides: next });
     get().log('Desvinculación DIAN', dianId, [dianId]);
