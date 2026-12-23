@@ -5,18 +5,19 @@
  * su registro contable al lado, más una fila por cada registro contable que
  * no está en la DIAN:
  *
- *   Fecha | Tipo | DIAN | Total DIAN | Contabilidad | Total contabilidad | Diferencia | Observación
+ *   Fecha | Tipo | DIAN | Total DIAN | Contabilidad | Total contabilidad | Diferencia | Observación | Observación manual
  *
  * Las notas crédito van en negativo, así los totales quedan netos.
  */
 
 import * as XLSX from 'xlsx';
-import type { DianMatch, DianReconciliationResult, DianTx, LedgerTx } from '../types';
+import type { DianMatch, DianMatchStatus, DianReconciliationResult, DianTx, LedgerTx } from '../types';
 import { DIAN_STATUS_LABEL } from '../types';
 import { formatNit } from '../normalize/nit';
 import { normalizeText } from '../normalize/text';
 import { isPaymentLine, isSelfWithholding, isSettlementLine, isTaxLine } from '../reconciliation/dianTaxes';
 import { dianDocKind, DOC_KIND_LABEL, kindSign, ledgerDocKind, type DocKind } from '../reconciliation/dianDocKind';
+import { dianNoteKey, ledgerNoteKey, type DianNotes } from '../reconciliation/dianNotes';
 import { normalizeRef } from '../normalize/text';
 
 export interface DianCrossRow {
@@ -34,6 +35,8 @@ export interface DianCrossRow {
   retenciones: number | null;
   diferencia: number | null;
   observacion: string;
+  /** Lo que escribió el usuario sobre el documento o sobre sus registros contables. */
+  observacionManual: string;
   detalle: string;
   /** Para el resumen. */
   kind: DocKind;
@@ -49,7 +52,7 @@ function observation(status: string, m: DianMatch | undefined): string {
 }
 
 /** Filas del reporte cruzado (también se usan en pruebas). */
-export function buildDianCrossRows(dian: DianTx[], ledger: LedgerTx[], result: DianReconciliationResult): DianCrossRow[] {
+export function buildDianCrossRows(dian: DianTx[], ledger: LedgerTx[], result: DianReconciliationResult, notes: DianNotes = {}): DianCrossRow[] {
   const ledgerById = new Map(ledger.map((l) => [l.id, l]));
   const dianById = new Map(dian.map((d) => [d.id, d]));
   const rows: DianCrossRow[] = [];
@@ -187,6 +190,7 @@ export function buildDianCrossRows(dian: DianTx[], ledger: LedgerTx[], result: D
       retenciones: ret !== null ? r2(sign * ret) : null,
       diferencia: l ? r2(sign * (m?.amountDiff ?? 0)) : r2(sign * d.amount),
       observacion: observation(status, m),
+      observacionManual: [...new Set([notes[dianNoteKey(d)], ...groupLines.map((x) => notes[ledgerNoteKey(x)])].filter(Boolean))].join(' · '),
       detalle: detail.join(' · '),
       kind,
       origen: 'DIAN',
@@ -253,6 +257,7 @@ export function buildDianCrossRows(dian: DianTx[], ledger: LedgerTx[], result: D
       retenciones: null,
       diferencia: r2(-sign * Math.abs(l.amount)),
       observacion: status === 'IGNORADO' ? 'Ignorado' : operation ? 'Pago a terceros (DO)' : 'No conciliado',
+      observacionManual: notes[ledgerNoteKey(l)] ?? '',
       detalle: operation
         ? 'Gasto de la operación DO ' + operation + ' por cuenta del cliente: la factura suele ir a nombre del importador, por eso no aparece en el reporte DIAN de la agencia' +
           (l.description ? ' · ' + l.description : '')
@@ -341,6 +346,39 @@ export function isInvoiceRegistration(l: LedgerTx, voucherHasSettlement = true, 
   return l.credit > l.debit;
 }
 
+/**
+ * Todo lo que tiene observación del usuario, incluidos los registros contables
+ * que no salen en la hoja del cruce (gastos, IVA, pagos…).
+ */
+export function buildDianNoteRows(dian: DianTx[], ledger: LedgerTx[], result: DianReconciliationResult, notes: DianNotes) {
+  const row = (
+    origen: string, fecha: Date | null, kind: DocKind | null, documento: string, nit: string, tercero: string,
+    valor: number, status: DianMatchStatus | undefined, nota: string,
+  ) => ({
+    Origen: origen,
+    Fecha: fecha,
+    Tipo: kind ? DOC_KIND_LABEL[kind] : 'Registro',
+    Documento: documento,
+    NIT: formatNit(nit),
+    Tercero: tercero,
+    Valor: r2(kindSign(kind) * Math.abs(valor)),
+    Estado: DIAN_STATUS_LABEL[status ?? 'NO_CONCILIADO'],
+    Observación: nota,
+  });
+  return [
+    ...dian.flatMap((d) => {
+      const note = notes[dianNoteKey(d)];
+      const doc = (d.prefix ? d.prefix + ' ' : '') + d.number;
+      return note ? [row('DIAN', d.issueDate, dianDocKind(d), doc, d.nit, d.thirdPartyName, d.amount, result.dianStatus.get(d.id), note)] : [];
+    }),
+    ...ledger.flatMap((l) => {
+      const note = notes[ledgerNoteKey(l)];
+      const doc = [l.documentNumber, l.invoiceNumber].filter(Boolean).join(' · ') || l.description;
+      return note ? [row('Contabilidad', l.date, ledgerDocKind(l), doc, l.thirdPartyId, l.thirdPartyName, l.amount, result.ledgerStatus.get(l.id), note)] : [];
+    }),
+  ];
+}
+
 /** Número de DO (operación aduanera del cliente) del registro, si lo trae. */
 function operationOf(l: LedgerTx): string | null {
   const m = String(l.description ?? '').match(/\bDO\s*:?\s*([A-Z0-9-]{4,})/i);
@@ -366,28 +404,29 @@ export function exportDianCross(
   ledger: LedgerTx[],
   result: DianReconciliationResult,
   meta: { dianFile: string; ledgerFile: string },
+  notes: DianNotes = {},
   fileName?: string,
 ): string {
-  const rows = buildDianCrossRows(dian, ledger, result);
+  const rows = buildDianCrossRows(dian, ledger, result, notes);
   const wb = XLSX.utils.book_new();
 
   /* --- Hoja 1: cruce --- */
   const header = [
     'Fecha', 'Tipo', 'DIAN', 'NIT', 'Tercero', 'Total DIAN', 'IVA DIAN', 'Contabilidad', 'Fecha contable', 'Cuenta',
-    'Total contabilidad', 'Retenciones', 'Diferencia', 'Observación', 'Detalle',
+    'Total contabilidad', 'Retenciones', 'Diferencia', 'Observación', 'Observación manual', 'Detalle',
   ];
   const aoa: unknown[][] = [header];
   for (const r of rows) {
     aoa.push([
       r.fecha, r.tipo, r.dianDoc, r.nit, r.tercero, r.totalDian, r.ivaDian, r.contabDoc, r.fechaContable, r.cuenta,
-      r.totalContab, r.retenciones, r.diferencia, r.observacion, r.detalle,
+      r.totalContab, r.retenciones, r.diferencia, r.observacion, r.observacionManual, r.detalle,
     ]);
   }
   const n = rows.length;
   // Totales con fórmula: se recalculan si se filtra o edita el archivo.
   aoa.push([]);
   aoa.push(['TOTAL', '', '', '', '', { f: `SUBTOTAL(9,F2:F${n + 1})` }, { f: `SUBTOTAL(9,G2:G${n + 1})` }, '', '', '',
-    { f: `SUBTOTAL(9,K2:K${n + 1})` }, { f: `SUBTOTAL(9,L2:L${n + 1})` }, { f: `SUBTOTAL(9,M2:M${n + 1})` }, '', 'Suma de las filas visibles (respeta los filtros)']);
+    { f: `SUBTOTAL(9,K2:K${n + 1})` }, { f: `SUBTOTAL(9,L2:L${n + 1})` }, { f: `SUBTOTAL(9,M2:M${n + 1})` }, '', '', 'Suma de las filas visibles (respeta los filtros)']);
   const ws = XLSX.utils.aoa_to_sheet(aoa, { cellDates: true });
   const moneyCols = [5, 6, 10, 11, 12];
   const dateCols = [0, 8];
@@ -401,7 +440,7 @@ export function exportDianCross(
       if (cell && cell.t === 'd') cell.z = DATE;
     }
   }
-  ws['!cols'] = [12, 14, 16, 15, 34, 15, 13, 24, 13, 11, 17, 13, 14, 26, 60].map((wch) => ({ wch }));
+  ws['!cols'] = [12, 14, 16, 15, 34, 15, 13, 24, 13, 11, 17, 13, 14, 26, 34, 60].map((wch) => ({ wch }));
   ws['!autofilter'] = { ref: XLSX.utils.encode_range({ s: { r: 0, c: 0 }, e: { r: n, c: header.length - 1 } }) };
   XLSX.utils.book_append_sheet(wb, ws, 'Cruce DIAN vs contabilidad');
 
@@ -436,6 +475,21 @@ export function exportDianCross(
   }
   ws2['!cols'] = [18, 30, 12, 18, 20, 16].map((wch) => ({ wch }));
   XLSX.utils.book_append_sheet(wb, ws2, 'Resumen');
+
+  /* --- Hoja 3: observaciones escritas por el usuario --- */
+  const noted = buildDianNoteRows(dian, ledger, result, notes);
+  if (noted.length) {
+    const ws3 = XLSX.utils.json_to_sheet(noted, { cellDates: true });
+    for (let r = 1; r <= noted.length; r++) {
+      const date = ws3[XLSX.utils.encode_cell({ r, c: 1 })];
+      if (date && date.t === 'd') date.z = DATE;
+      const value = ws3[XLSX.utils.encode_cell({ r, c: 6 })];
+      if (value) value.z = MONEY;
+    }
+    ws3['!cols'] = [14, 12, 14, 24, 15, 34, 15, 26, 44].map((wch) => ({ wch }));
+    ws3['!autofilter'] = { ref: XLSX.utils.encode_range({ s: { r: 0, c: 0 }, e: { r: noted.length, c: 8 } }) };
+    XLSX.utils.book_append_sheet(wb, ws3, 'Observaciones');
+  }
 
   const d = new Date();
   const name =

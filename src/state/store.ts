@@ -33,6 +33,7 @@ import {
   reconcileDian,
   type DianConfig,
 } from '../core/reconciliation/dianEngine';
+import { loadDianNotes, saveDianNotes, type DianNotes } from '../core/reconciliation/dianNotes';
 import { generateDemoSheets } from '../core/demo/sampleData';
 import { generateDianDemoSheets } from '../core/demo/dianSampleData';
 import { reconcileAll, type ConsolidatedResult, type StatementInput } from '../core/analytics/consolidated';
@@ -217,7 +218,9 @@ interface AppState {
   linkDianManual: (dianId: string, ledgerIds: string | string[]) => void;
   unlinkDian: (dianId: string) => void;
   toggleIgnoreDian: (kind: 'dian' | 'ledger', id: string) => void;
-  setDianNote: (id: string, note: string) => void;
+  /** Observaciones del usuario por documento (ver `dianNotes.ts`); se conservan en el navegador. */
+  dianNotes: DianNotes;
+  setDianNote: (key: string, note: string) => void;
 }
 
 const emptySlot = (): ImportSlot => ({ file: null, mapping: {}, detection: null, fileName: '' });
@@ -920,9 +923,17 @@ export const useStore = create<AppState>((set, get) => ({
     void get().runDian();
   },
 
-  setDianNote(id, note) {
-    const ov = get().dianOverrides;
-    set({ dianOverrides: { ...ov, notes: { ...ov.notes, [id]: note } } });
-    get().log('Observación registrada (DIAN)', id + ': ' + note.slice(0, 80), [id]);
+  dianNotes: loadDianNotes() ?? {},
+  setDianNote(key, note) {
+    const text = note.trim();
+    // Se parte de lo guardado para no pisar lo escrito en otra pestaña.
+    const next = { ...(loadDianNotes() ?? get().dianNotes) };
+    if (text) next[key] = text;
+    else delete next[key];
+    set({ dianNotes: next });
+    if (!saveDianNotes(next)) {
+      set({ dianError: 'El navegador no permitió guardar la observación: se perderá al cerrar la página. Exporte el cruce a Excel para conservarla.' });
+    }
+    get().log(text ? 'Observación registrada (DIAN)' : 'Observación borrada (DIAN)', key + (text ? ': ' + text.slice(0, 80) : ''), [key]);
   },
 }));
